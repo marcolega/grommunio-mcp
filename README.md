@@ -1,0 +1,222 @@
+# grommunio-mcp
+
+Ponte **MCP** (Model Context Protocol, il protocollo con cui gli assistenti AI usano strumenti esterni) verso una casella **grommunio**, tramite **EWS** (Exchange Web Services, la stessa interfaccia di Exchange). Dà a un assistente (Claude, Grok…) accesso a posta, calendario, attività e contatti, con un **livello di accesso diverso per ogni client**.
+
+```
+Claude (IP Anthropic) ─┐
+                       ├─443─► router ─► nginx sulla VM grommunio (mcp.example.com)
+Grok   (IP Google)  ───┘                      │  filtro: X-MCP-Access + IP
+                                              ▼
+                               container sul TrueNAS 192.168.1.10:8090
+                                              │  segreto nell'URL -> casella + livello
+                                              ▼  EWS
+                               grommunio  https://mail.example.com/EWS/Exchange.asmx
+```
+
+| File | Dove va | A cosa serve |
+|---|---|---|
+| `server.py`, `Dockerfile`, `requirements.txt` | TrueNAS | codice e costruzione dell'immagine |
+| `docker-compose.yml` | TrueNAS (YAML dell'app) | come avviare il container |
+| `.env.example` | TrueNAS, da copiare in `.env` | configurazione (password e segreti solo nel `.env`) |
+| `nginx/mcp.conf` | **VM grommunio**, in `/etc/nginx/conf.d/` | pubblicazione su internet con il filtro |
+
+Nomi, indirizzi e IP nei file sono **esempi** da adattare:
+
+| Esempio | Cosa rappresenta |
+|---|---|
+| `mail.example.com` | nome pubblico di grommunio |
+| `mcp.example.com` | nome pubblico del connettore |
+| `mcp-service@example.com` | account di servizio grommunio usato dal connettore |
+| `mario.rossi@example.com` | casella a cui accede il connettore |
+| `192.168.1.10` | IP del TrueNAS che ospita il container |
+| `192.168.1.0/24` | rete LAN di casa |
+| `/mnt/tank/apps/grommunio-mcp` | cartella sul TrueNAS (`tank` = nome del pool) |
+
+---
+
+## Strumenti
+
+| Area | Strumenti |
+|---|---|
+| Generale | `whoami` (casella, account di servizio e livello del client) |
+| Posta, lettura | `list_folders`, `search_emails`, `read_email`, `read_attachment_text` |
+| Posta, scrittura | `send_email`, `create_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
+| Calendario | `list_events`, `read_event`, `create_event`, `update_event`, `delete_event` |
+| Attività | `list_tasks`, `create_task`, `complete_task` |
+| Contatti | `search_contacts` (contatti personali e rubrica del server) |
+
+- `create_event` accetta invitati obbligatori (`attendees`) e facoltativi (`optional_attendees`).
+- `update_event` può aggiungere invitati (`add_attendees`, `add_optional_attendees`) o toglierli (`remove_attendees`). Se cambiano solo gli invitati, l'invito parte solo a chi è stato aggiunto o tolto.
+- `delete_email` e `delete_event` spostano in Posta eliminata, quindi è tutto recuperabile.
+- Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
+
+## Sicurezza: livelli per client
+
+Ogni client ha nel `.env` tre righe con lo stesso suffisso libero `<x>`:
+
+```
+CLIENT_SECRET_<x>=...        # segreto nell'URL (almeno 24 caratteri)
+CLIENT_MAILBOX_<x>=...       # casella che può usare
+CLIENT_ACCESS_<x>=full       # full | write | read
+```
+
+| Livello | Cosa può fare | Da dove (nginx) | Intestazione `X-MCP-Access` |
+|---|---|---|---|
+| `full` | tutto | solo IP Anthropic e LAN | assente oppure `full` |
+| `write` | tutto tranne `move_email`, `delete_email`, `delete_event` | ovunque | `write` |
+| `read` | solo strumenti di lettura | ovunque | `read` |
+
+Il controllo avviene in due punti:
+
+1. **nginx** fa passare da qualsiasi IP solo chi dichiara `write` o `read`. Chi dichiara `full`, o non dichiara niente, deve arrivare dagli IP consentiti.
+2. **il server** confronta il livello dichiarato con quello del segreto usato: se non coincidono risponde `403`. Chi ha un segreto `full` non può quindi dichiarare `write` per aggirare il filtro IP.
+
+Altre protezioni:
+- il segreto non finisce nei log, né di nginx (`access_log off`) né del container (`access_log=False`);
+- un client `write` vede comunque gli strumenti di cancellazione nell'elenco, ma se li usa riceve un rifiuto, e nel log compare `client <x> (write): delete_email rifiutato`.
+
+L'indirizzo del connettore può essere sia `https://mcp.example.com/<segreto>` sia `https://mcp.example.com/<segreto>/mcp`.
+
+---
+
+## Installazione da zero
+
+### 1. Prerequisiti
+
+- TrueNAS SCALE 24.10 o successivo (app basate su Docker).
+- Un account di servizio in grommunio (qui `mcp-service@example.com`) con i permessi delegati sulla casella da usare.
+- Un record DNS `mcp.example.com` verso l'IP pubblico di casa (va bene un CNAME verso `mail.example.com`).
+- Il certificato TLS che copra `mcp.example.com` sulla VM grommunio.
+
+### 2. Portare i file sul TrueNAS
+
+Dalla shell del TrueNAS:
+
+```bash
+sudo git clone --depth 1 https://github.com/marcolega/grommunio-mcp.git /mnt/tank/apps/grommunio-mcp
+```
+
+Aggiornamenti successivi (il `.env` non viene toccato, è in `.gitignore`):
+
+```bash
+cd /mnt/tank/apps/grommunio-mcp && git fetch -q --depth 1 origin main && git checkout -q -f -B main origin/main && git log --oneline -1
+```
+
+Se la shell si rifiuta per "dubious ownership" (cartella di un altro utente):
+`git config --global --add safe.directory /mnt/tank/apps/grommunio-mcp`.
+
+### 3. Configurazione e costruzione (shell del TrueNAS)
+
+Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
+
+```bash
+cd /mnt/tank/apps/grommunio-mcp && \
+sudo cp .env.example .env && sudo chmod 600 .env && \
+sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
+sudo docker build -t grommunio-mcp:1.2 . && \
+echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
+```
+
+Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle e livelli dei client, salva. Poi prova il collegamento a grommunio:
+
+```bash
+cd /mnt/tank/apps/grommunio-mcp && \
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.2 -c "
+import server
+server.CURRENT.set(next(iter(server.MAILBOXES.values())))
+a = server.account()
+print('OK, posta in arrivo:', a.inbox.total_count, 'messaggi,', a.inbox.unread_count, 'non letti')"
+```
+
+Come leggere il risultato:
+- **`OK, posta in arrivo: …`**: il collegamento va.
+- **`401` / `Unauthorized`**: utente o password sbagliati (prova anche `EWS_AUTH=ntlm`).
+- **errore di connessione o di certificato**: il TrueNAS non raggiunge `mail.example.com`. Usa l'IP della VM in `EWS_URL`, con `EWS_VERIFY_TLS=false`.
+
+### 4. Avviare il container (app TrueNAS)
+
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.2`) deve essere quello appena costruito.
+
+Verifica:
+
+```bash
+curl -s http://127.0.0.1:8090/health && echo && sudo docker logs --tail 20 grommunio-mcp
+```
+
+Deve rispondere `ok`, e nei log devono comparire le righe `client <x>: casella …, accesso …`.
+
+Nella scheda dell'app TrueNAS mostra sempre `Version: 1.0.0`: è la versione della scheda dell'app personalizzata, non dell'immagine. L'immagine in uso si vede con:
+```bash
+sudo docker inspect grommunio-mcp --format '{{.Config.Image}}'
+```
+
+### 5. nginx sulla VM grommunio
+
+```bash
+sudo cp nginx/mcp.conf /etc/nginx/conf.d/mcp.conf && sudo nginx -t && sudo systemctl reload nginx
+```
+
+Controlla nel file i percorsi del certificato e l'IP del TrueNAS. Il router non va toccato, perché la 443 arriva già a questo nginx.
+
+Prova dalla LAN (sostituisci `SEGRETO_1` con `CLIENT_SECRET_1`):
+
+```bash
+curl -s https://mcp.example.com/SEGRETO_1/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+ -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"prova","version":"1"}}}' | head -c 300 ; echo
+```
+
+Nella risposta deve comparire `"serverInfo":{"name":"grommunio"`. Gli altri casi:
+- `403` da nginx: IP non consentito per un livello `full`;
+- `403` `Forbidden` dal server: il livello dichiarato non coincide con quello del segreto;
+- `404`: segreto sbagliato;
+- `502`: nginx non raggiunge il container.
+
+### 6. Connettori
+
+**Claude** (livello `full`): claude.ai → Impostazioni → Connettori → Aggiungi connettore personalizzato.
+- URL: `https://mcp.example.com/<CLIENT_SECRET_1>`
+- campi OAuth e intestazioni vuoti
+
+**Grok** (livello `write`): grok.com/connectors → New Connector → Custom.
+- URL: `https://mcp.example.com/<CLIENT_SECRET_2>`
+- intestazione con chiave `X-MCP-Access` e valore `write`
+
+Prova:
+- chiedi a Claude `whoami`: deve rispondere `access: full`;
+- chiedi a Grok di cancellare una mail di prova: deve rifiutare.
+
+---
+
+## Manutenzione
+
+| Cosa | Come |
+|---|---|
+| Log | `sudo docker logs --tail 50 grommunio-mcp` |
+| Modifica al `.env` | Apps → grommunio-mcp → **Edit** → **Save** (ricrea il container) |
+| Nuova versione del codice | sostituisci `server.py`, poi `sudo docker build -t grommunio-mcp:<nuova> .`, poi nell'app Edit → `image: grommunio-mcp:<nuova>` → Save. Tieni la versione precedente finché la nuova non è verificata |
+| Tornare indietro | Edit → rimetti il tag precedente → Save |
+| Pulizia vecchie immagini | `sudo docker rmi grommunio-mcp:<vecchia> && sudo docker image prune -f` |
+| Aggiungere un client | tre righe `CLIENT_*_<x>` nel `.env`, Edit → Save, nuovo connettore con l'intestazione giusta |
+| Cambiare un segreto | vedi sotto |
+| Spegnere un client | togli le sue righe dal `.env`, Edit → Save |
+| Spegnere tutto | `sudo docker stop grommunio-mcp`, oppure ferma l'app |
+
+**Cambiare il segreto di un client** (`X` = suffisso):
+
+```bash
+X=2 && cd /mnt/tank/apps/grommunio-mcp && \
+grep -q "^CLIENT_SECRET_$X=" .env || { echo "STOP: CLIENT_SECRET_$X non trovato"; false; } && \
+S=$(openssl rand -hex 24) && sudo sed -i "s|^CLIENT_SECRET_$X=.*|CLIENT_SECRET_$X=$S|" .env && \
+echo "Nuovo URL: https://mcp.example.com/$S" ; unset S X
+```
+
+Poi Edit → Save sull'app e aggiorna l'URL nel connettore. nginx non va toccato.
+
+Se cambi la password dell'account di servizio, aggiornala in `EWS_PASSWORD` e fai Edit → Save.
+
+## Note tecniche
+
+- **Date MAPI**: grommunio non restituisce sempre `DateTimeReceived/Sent`, quindi il server legge le proprietà MAPI usate da Outlook. grommunio le scrive con 7 cifre decimali (`…30.522427100Z`), che `exchangelib` non riconosce: `server.py` toglie i decimali prima di interpretarle. Se il server rifiuta comunque quelle proprietà, la lettura riprova senza.
+- **Ricerca**: se il filtro lato server non funziona, ripiega su una ricerca locale sugli ultimi 1000 messaggi.
+- **Allegati**: si leggono solo quelli di testo (txt, csv, html, ics…), non PDF né Office.
+- **Variabili superate**: `MCP_SECRET` e `MCP_MAILBOXES` sono ancora accettate per compatibilità, sempre con livello `full`. Preferisci le righe `CLIENT_*`.

@@ -1,0 +1,17 @@
+services:
+  grommunio-mcp:
+    # versione dell'immagine costruita in locale: cambiala a ogni nuova build
+    image: grommunio-mcp:1.2
+    pull_policy: never          # immagine costruita in locale, non scaricarla
+    container_name: grommunio-mcp
+    restart: unless-stopped
+    env_file:
+      - /mnt/tank/apps/grommunio-mcp/.env
+    ports:
+      - "8090:8090"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m

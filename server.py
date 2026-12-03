@@ -1,0 +1,1096 @@
+"""
+grommunio-mcp: ponte MCP (Model Context Protocol) verso una casella grommunio via EWS.
+
+Espone a Claude strumenti per posta, calendario, attività e contatti.
+Configurazione solo da variabili d'ambiente (vedi .env.example).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import html
+import logging
+import os
+import re
+import threading
+from collections import OrderedDict
+from contextvars import ContextVar
+from html.parser import HTMLParser
+from typing import Any
+
+import anyio
+from exchangelib import (
+    BASIC,
+    DELEGATE,
+    NTLM,
+    Account,
+    CalendarItem,
+    Configuration,
+    Credentials,
+    EWSDate,
+    EWSDateTime,
+    EWSTimeZone,
+    FileAttachment,
+    HTMLBody,
+    Mailbox,
+    Message,
+    Q,
+)
+from exchangelib import Attendee, ExtendedProperty
+from exchangelib.folders import Folder
+from exchangelib.items import Contact, Task
+from exchangelib.properties import ItemId
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+
+# ---------------------------------------------------------------- configurazione
+
+EWS_URL = os.environ.get("EWS_URL", "https://mail.example.com/EWS/Exchange.asmx")
+EWS_USER = os.environ.get("EWS_USER", "")            # di solito l'indirizzo email
+EWS_PASSWORD = os.environ.get("EWS_PASSWORD", "")
+EWS_EMAIL = os.environ.get("EWS_EMAIL", EWS_USER)    # casella principale
+EWS_AUTH = os.environ.get("EWS_AUTH", "basic").lower()  # basic | ntlm
+EWS_VERIFY_TLS = os.environ.get("EWS_VERIFY_TLS", "true").lower() != "false"
+TIMEZONE = os.environ.get("TZ", "Europe/Rome")
+
+MCP_SECRET = os.environ.get("MCP_SECRET", "")
+# altre caselle servite dallo stesso container: "segreto=indirizzo,segreto=indirizzo"
+MCP_MAILBOXES = os.environ.get("MCP_MAILBOXES", "")
+MCP_PORT = int(os.environ.get("MCP_PORT", "8090"))
+# indirizzi "Da" ammessi oltre alla casella principale, separati da virgola
+SEND_AS = [a.strip().lower() for a in os.environ.get("SEND_AS", "").split(",") if a.strip()]
+MAX_BODY_CHARS = int(os.environ.get("MAX_BODY_CHARS", "20000"))
+
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("grommunio-mcp")
+# exchangelib è molto verbosa a INFO
+logging.getLogger("exchangelib").setLevel(logging.WARNING)
+
+if not (EWS_USER and EWS_PASSWORD):
+    raise SystemExit("EWS_USER ed EWS_PASSWORD sono obbligatori")
+
+# segreto nell'URL -> casella da usare
+MAILBOXES: dict[str, str] = {}
+ACCESS: dict[str, str] = {}   # segreto -> full / write / read
+LABEL: dict[str, str] = {}    # segreto -> suffisso del client (solo per i log)
+if MCP_SECRET:
+    MAILBOXES[MCP_SECRET] = EWS_EMAIL
+for entry in filter(None, (e.strip() for e in MCP_MAILBOXES.split(","))):
+    sec, _, mail = entry.partition("=")
+    MAILBOXES[sec.strip()] = mail.strip()
+# client nel .env, tre righe con lo stesso suffisso libero (lettere/numeri):
+#   CLIENT_SECRET_<x>=...   CLIENT_MAILBOX_<x>=...   CLIENT_ACCESS_<x>=full|write|read
+#   full  = tutto
+#   write = tutto tranne cancellare e spostare
+#   read  = solo lettura
+# Il client deve dichiarare lo stesso livello nell'intestazione X-MCP-Access
+# (assente = full); se non coincide la richiesta viene rifiutata.
+import re
+ACCESS_LEVELS = ("full", "write", "read")
+for key in sorted(os.environ):
+    m = re.fullmatch(r"CLIENT_SECRET_([A-Za-z0-9]+)", key)
+    if not m:
+        continue
+    x = m.group(1)
+    sec = os.environ[key].strip()
+    mail = os.environ.get(f"CLIENT_MAILBOX_{x}", EWS_EMAIL).strip()
+    level = os.environ.get(f"CLIENT_ACCESS_{x}", "read").strip().lower()
+    if level not in ACCESS_LEVELS:
+        raise SystemExit(f"CLIENT_ACCESS_{x} non valido: {level!r} (usa full, write o read)")
+    MAILBOXES[sec] = mail
+    ACCESS[sec] = level
+    LABEL[sec] = x
+
+if not MAILBOXES:
+    raise SystemExit("Nessun segreto configurato (MCP_SECRET o MCP_MAILBOXES)")
+for sec, mail in MAILBOXES.items():
+    if len(sec) < 24 or "@" not in mail:
+        raise SystemExit(f"Voce non valida per la casella {mail or '?'}: segreto di almeno "
+                         "24 caratteri (openssl rand -hex 24) e indirizzo completo")
+
+# casella della richiesta in corso (impostata dal segreto nell'URL)
+CURRENT: ContextVar[str] = ContextVar("mailbox")
+CURRENT_ACCESS: ContextVar[str] = ContextVar("access", default="read")
+CURRENT_LABEL: ContextVar[str] = ContextVar("label", default="?")
+
+if not EWS_VERIFY_TLS:
+    from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
+    BaseProtocol.HTTP_ADAPTER_CLS = NoVerifyHTTPAdapter
+
+TZ = EWSTimeZone(TIMEZONE)
+
+# grommunio restituisce le date MAPI con 7 cifre decimali (es. 07:11:30.522427100Z),
+# che exchangelib non riconosce: tolgo i decimali prima di interpretarle.
+import re
+_ews_from_string = EWSDateTime.from_string.__func__
+
+
+def _from_string_grommunio(cls, date_string):
+    if isinstance(date_string, str):
+        date_string = re.sub(r"\.\d+Z$", "Z", date_string)
+    return _ews_from_string(cls, date_string)
+
+
+EWSDateTime.from_string = classmethod(_from_string_grommunio)
+
+
+# grommunio via EWS non restituisce sempre DateTimeReceived/Sent: le leggiamo
+# direttamente dalle proprietà MAPI che usa Outlook
+class MapiDeliveryTime(ExtendedProperty):      # PR_MESSAGE_DELIVERY_TIME
+    property_tag = 0x0E06
+    property_type = "SystemTime"
+
+
+class MapiSubmitTime(ExtendedProperty):        # PR_CLIENT_SUBMIT_TIME
+    property_tag = 0x0039
+    property_type = "SystemTime"
+
+
+Message.register("mapi_delivery_time", MapiDeliveryTime)
+Message.register("mapi_submit_time", MapiSubmitTime)
+
+# ---------------------------------------------------------------- account EWS
+
+_accounts: dict[str, Account] = {}
+_lock = threading.Lock()
+
+
+def mailbox() -> str:
+    return CURRENT.get()
+
+
+def account() -> Account:
+    """Connessione EWS alla casella della richiesta in corso (una per casella)."""
+    mb = mailbox()
+    with _lock:
+        if mb not in _accounts:
+            creds = Credentials(EWS_USER, EWS_PASSWORD)
+            config = Configuration(
+                service_endpoint=EWS_URL,
+                credentials=creds,
+                auth_type=NTLM if EWS_AUTH == "ntlm" else BASIC,
+                max_connections=4,
+            )
+            _accounts[mb] = Account(
+                primary_smtp_address=mb,
+                config=config,
+                autodiscover=False,
+                access_type=DELEGATE,
+                default_timezone=TZ,
+            )
+            log.info("Connesso a %s: casella %s, utente %s", EWS_URL, mb, EWS_USER)
+        return _accounts[mb]
+
+
+def reset_account(mb: str) -> None:
+    with _lock:
+        _accounts.pop(mb, None)
+
+
+async def run(fn, *args):
+    """Esegue codice exchangelib (sincrono) in un thread, sulla casella della
+    richiesta, con un nuovo tentativo se la connessione era caduta."""
+    mb = mailbox()
+
+    def call():
+        token = CURRENT.set(mb)
+        try:
+            return fn(*args)
+        finally:
+            CURRENT.reset(token)
+
+    try:
+        return await anyio.to_thread.run_sync(call)
+    except (ConnectionError, OSError):
+        reset_account(mb)
+        return await anyio.to_thread.run_sync(call)
+
+
+# ---------------------------------------------------------------- utilità
+
+
+class _TextExtractor(HTMLParser):
+    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script", "head"):
+            self._skip += 1
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head") and self._skip:
+            self._skip -= 1
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+# spazi a larghezza zero e simili usati nelle mail pubblicitarie
+INVISIBLE = re.compile("[\u00ad\u034f\u200b-\u200f\u2028\u2029\u2060-\u2064\ufeff]")
+
+
+def html_to_text(s: str) -> str:
+    p = _TextExtractor()
+    try:
+        p.feed(s)
+        text = "".join(p.parts)
+    except Exception:
+        text = re.sub(r"<[^>]+>", " ", s)
+    text = html.unescape(text)
+    text = INVISIBLE.sub("", text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n[ .]*(?=\n)", "\n", text)   # righe con solo spazi o punti
+    text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def body_text(item) -> str:
+    b = getattr(item, "body", None)
+    if b is None:
+        return ""
+    text = html_to_text(str(b)) if isinstance(b, HTMLBody) else INVISIBLE.sub("", str(b))
+    if len(text) > MAX_BODY_CHARS:
+        text = text[:MAX_BODY_CHARS] + f"\n[... testo troncato a {MAX_BODY_CHARS} caratteri]"
+    return text
+
+
+def make_body(text: str, is_html: bool):
+    if is_html:
+        return HTMLBody(text)
+    # testo semplice convertito in HTML leggero, così Outlook lo mostra bene
+    escaped = html.escape(text).replace("\n", "<br>\n")
+    return HTMLBody(f"<html><body><div style=\"font-family:Calibri,Arial,sans-serif\">{escaped}</div></body></html>")
+
+
+def iso(v) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, EWSDateTime):
+        return v.astimezone(TZ).isoformat(timespec="minutes")
+    if isinstance(v, (dt.date, dt.datetime)):
+        return v.isoformat()
+    return str(v)
+
+
+def mbox(m) -> str | None:
+    if m is None:
+        return None
+    if m.name and m.email_address and m.name != m.email_address:
+        return f"{m.name} <{m.email_address}>"
+    return m.email_address or m.name
+
+
+def mailboxes(lst) -> list[str]:
+    return [x for x in (mbox(m) for m in (lst or [])) if x]
+
+
+def parse_dt(s: str, end_of_day: bool = False) -> EWSDateTime:
+    """Accetta '2026-11-29', '2026-11-29 15:30', '2026-11-29T15:30'."""
+    s = s.strip().replace(" ", "T")
+    if len(s) == 10:
+        d = dt.date.fromisoformat(s)
+        t = dt.time(23, 59, 59) if end_of_day else dt.time(0, 0)
+        naive = dt.datetime.combine(d, t)
+    else:
+        naive = dt.datetime.fromisoformat(s)
+        if naive.tzinfo is not None:
+            return EWSDateTime.from_datetime(naive).astimezone(TZ)
+    return EWSDateTime.from_datetime(naive.replace(tzinfo=TZ))
+
+
+def parse_date(s: str) -> EWSDate:
+    return EWSDate.from_date(dt.date.fromisoformat(s.strip()[:10]))
+
+
+def addr_list(v: list[str] | None) -> list[Mailbox] | None:
+    if not v:
+        return None
+    return [Mailbox(email_address=a.strip()) for a in v if a and a.strip()]
+
+
+# ----- riferimenti corti
+# Gli id EWS sono stringhe base64 di ~100 caratteri: ricopiarle è facile sbagliare
+# e un id troncato resta base64 valido, quindi il server non se ne accorge.
+# Ogni elemento restituito ha anche "ref", un codice di 8 caratteri ricavato
+# dall'id (sempre uguale per lo stesso elemento); gli strumenti accettano entrambi.
+
+REF_MAX = 5000                                   # riferimenti tenuti in memoria per casella
+_refs: dict[str, "OrderedDict[str, str]"] = {}   # casella -> (ref -> id completo)
+_refs_lock = threading.Lock()
+
+
+def ref_for(item_id: str | None) -> str | None:
+    """Codice corto per un id, memorizzato per la casella corrente."""
+    if not item_id:
+        return None
+    r = hashlib.sha1(item_id.encode()).hexdigest()[:8]
+    with _refs_lock:
+        m = _refs.setdefault(mailbox(), OrderedDict())
+        m[r] = item_id
+        m.move_to_end(r)
+        while len(m) > REF_MAX:
+            m.popitem(last=False)
+    return r
+
+
+def resolve_id(value: str) -> str:
+    """Da ref o id completo all'id completo; errore chiaro se non riconosciuto."""
+    v = (value or "").strip()
+    with _refs_lock:
+        full = _refs.get(mailbox(), {}).get(v)
+    if full:
+        return full
+    if len(v) < 40:
+        raise ValueError(f"Riferimento '{v}' sconosciuto (forse il connettore è stato riavviato): "
+                         "ripeti la ricerca e usa il campo ref restituito")
+    return v
+
+
+def get_item(item_id: str):
+    item_id = resolve_id(item_id)
+    try:
+        items = list(account().fetch(ids=[ItemId(id=item_id)]))
+    except Exception as e:  # noqa: BLE001
+        if "E-3149" in str(e):
+            raise ValueError("Id incompleto o alterato (E-3149): ripeti la ricerca e usa il campo "
+                             "ref invece di ricopiare l'id") from e
+        # ripiego: senza le proprietà MAPI delle date
+        log.warning("Lettura con proprietà MAPI fallita (%s), riprovo senza", e)
+        fields = [f.name for f in Message.FIELDS if not f.name.startswith("mapi_")]
+        items = list(account().fetch(ids=[ItemId(id=item_id)], only_fields=fields))
+    if not items or isinstance(items[0], Exception):
+        raise ValueError(f"Elemento non trovato: {items[0] if items else item_id}")
+    return items[0]
+
+
+def check_from(from_address: str | None) -> Mailbox | None:
+    """Mittente da impostare. Con un account di servizio (delega) il mittente va
+    sempre indicato, altrimenti grommunio usa l'account di servizio."""
+    mb = mailbox()
+    delegated = EWS_USER.strip().lower() != mb.lower()
+    if not from_address or from_address.strip().lower() == mb.lower():
+        return Mailbox(email_address=mb) if delegated else None
+    a = from_address.strip().lower()
+    if a not in SEND_AS:
+        raise ValueError(f"Indirizzo mittente {from_address} non abilitato (variabile SEND_AS). "
+                         f"Ammessi: {', '.join([mb] + SEND_AS)}")
+    return Mailbox(email_address=from_address.strip())
+
+
+WELL_KNOWN = {
+    "inbox": "inbox", "posta in arrivo": "inbox", "arrivo": "inbox",
+    "sent": "sent", "inviata": "sent", "posta inviata": "sent", "inviati": "sent",
+    "drafts": "drafts", "bozze": "drafts",
+    "trash": "trash", "eliminata": "trash", "posta eliminata": "trash", "cestino": "trash",
+    "junk": "junk", "spam": "junk", "posta indesiderata": "junk",
+    "outbox": "outbox", "posta in uscita": "outbox",
+}
+
+
+def all_mail_folders() -> list[Folder]:
+    root = account().msg_folder_root
+    return [f for f in root.walk() if isinstance(f, Folder) and
+            (f.folder_class in (None, "IPF.Note") or f.folder_class.startswith("IPF.Note"))]
+
+
+def folder_path(f: Folder) -> str:
+    root_path = account().msg_folder_root.absolute
+    p = f.absolute
+    return p[len(root_path):].lstrip("/") if p.startswith(root_path) else p
+
+
+def resolve_folder(name: str | None) -> Folder:
+    if not name:
+        return account().inbox
+    key = name.strip().lower()
+    if key in WELL_KNOWN:
+        return getattr(account(), WELL_KNOWN[key])
+    folders = all_mail_folders()
+    for f in folders:                      # percorso completo, es. "Posta in arrivo/Fatture"
+        if folder_path(f).lower() == key.strip("/"):
+            return f
+    matches = [f for f in folders if (f.name or "").lower() == key]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError("Più cartelle con questo nome, usa il percorso completo: " +
+                         ", ".join(folder_path(f) for f in matches))
+    raise ValueError(f"Cartella '{name}' non trovata. Usa list_folders per l'elenco.")
+
+
+DATE_ATTRS = ("datetime_received", "mapi_delivery_time", "datetime_sent",
+              "mapi_submit_time", "datetime_created", "last_modified_time")
+
+
+def item_date(m):
+    for a in DATE_ATTRS:
+        v = getattr(m, a, None)
+        if v:
+            return v
+    return None
+
+
+def msg_summary(m) -> dict[str, Any]:
+    return {
+        "ref": ref_for(m.id),
+        "id": m.id,
+        "date": iso(item_date(m)),
+        "from": mbox(getattr(m, "sender", None)),
+        "to": getattr(m, "display_to", None),
+        "subject": m.subject,
+        "is_read": getattr(m, "is_read", None),
+        "has_attachments": getattr(m, "has_attachments", None),
+    }
+
+
+BASE_FIELDS = ("id", "changekey", "subject", "sender", "display_to",
+               "datetime_received", "datetime_sent", "datetime_created",
+               "last_modified_time", "is_read", "has_attachments")
+MAPI_FIELDS = ("mapi_delivery_time", "mapi_submit_time")
+_use_mapi = True
+
+
+def fetch(qs, n: int, extra: tuple = ()) -> list:
+    """Esegue la query con i campi di riepilogo; se il server rifiuta le
+    proprietà MAPI, le disattiva e riprova senza."""
+    global _use_mapi
+    if _use_mapi:
+        try:
+            return list(qs.only(*BASE_FIELDS, *MAPI_FIELDS, *extra)[:n])
+        except Exception as e:  # noqa: BLE001
+            log.warning("Proprietà MAPI delle date non supportate (%s): le disattivo", e)
+            _use_mapi = False
+    return list(qs.only(*BASE_FIELDS, *extra)[:n])
+
+# ---------------------------------------------------------------- server MCP
+
+mcp = FastMCP(
+    "grommunio",
+    instructions=(
+        "Accesso a una casella grommunio (posta, calendario, attività, contatti); "
+        "lo strumento whoami dice quale. "
+        f"Fuso orario {TIMEZONE}. Prima di inviare, rispondere, spostare o cancellare "
+        "conferma sempre con l'utente destinatari, testo e azione."
+    ),
+    host="0.0.0.0",
+    port=MCP_PORT,
+    streamable_http_path="/mcp",   # il segreto lo toglie SecretRouter
+    stateless_http=True,
+    json_response=True,
+    log_level=os.environ.get("LOG_LEVEL", "INFO"),
+    # dietro nginx l'Host è mcp.example.com: la protezione DNS-rebinding serve
+    # per i server in ascolto su localhost, qui la sicurezza la fanno segreto e nginx
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+
+NO_DELETE_TOOLS = {"move_email", "delete_email", "delete_event"}
+
+
+def check_access(fn):
+    """Rifiuta lo strumento se il livello del client non lo permette."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        level = CURRENT_ACCESS.get()
+        if level == "read" or (level == "write" and fn.__name__ in NO_DELETE_TOOLS):
+            log.warning("client %s (%s): %s rifiutato", CURRENT_LABEL.get(), level, fn.__name__)
+            raise PermissionError(f"Operazione non consentita con accesso '{level}'")
+        return await fn(*args, **kwargs)
+    return wrapper
+
+
+def write_tool(**kw):
+    """Registra uno strumento che modifica, controllato dal livello del client."""
+    def deco(fn):
+        return mcp.tool(**kw)(check_access(fn))
+    return deco
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(_: Request):
+    return PlainTextResponse("ok")
+
+
+# ----- generale
+
+
+@mcp.tool(annotations=RO)
+async def whoami() -> dict:
+    """Dice quale casella sta usando questo connettore e cosa può fare."""
+    return {"mailbox": mailbox(), "service_account": EWS_USER, "access": CURRENT_ACCESS.get(),
+            "send_as": SEND_AS, "timezone": TIMEZONE}
+
+
+# ----- posta
+
+
+@mcp.tool(annotations=RO)
+async def list_folders() -> list[dict]:
+    """Elenca le cartelle di posta con numero di messaggi e non letti."""
+    def _do():
+        return [{"path": folder_path(f), "total": f.total_count, "unread": f.unread_count}
+                for f in all_mail_folders()]
+    return await run(_do)
+
+
+@mcp.tool(annotations=RO)
+async def search_emails(
+    folder: str = "inbox",
+    text: str | None = None,
+    sender: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    unread_only: bool = False,
+    limit: int = 20,
+) -> list[dict]:
+    """Cerca messaggi in una cartella (default: posta in arrivo), dal più recente.
+    Ogni risultato ha un ref corto: usalo come message_id negli altri strumenti.
+
+    folder: nome o percorso (inbox, sent, drafts, trash, junk o es. "Posta in arrivo/Fatture").
+    text: parola cercata in oggetto e testo. sender: parte del nome o dell'indirizzo del mittente.
+    since/until: date ISO, es. 2026-11-01. limit: massimo 100.
+    """
+    limit = max(1, min(limit, 100))
+
+    def _do():
+        f = resolve_folder(folder)
+        qs = f.all()
+        if since:
+            qs = qs.filter(datetime_received__gte=parse_dt(since))
+        if until:
+            qs = qs.filter(datetime_received__lte=parse_dt(until, end_of_day=True))
+        if unread_only:
+            qs = qs.filter(is_read=False)
+        qs = qs.order_by("-datetime_received")
+
+        if not text and not sender:
+            return [msg_summary(m) for m in fetch(qs, limit)]
+
+        # prima la ricerca lato server; se grommunio non supporta il filtro, si filtra qui
+        try:
+            sq = qs
+            if text:
+                sq = sq.filter(Q(subject__icontains=text) | Q(body__icontains=text))
+            items = fetch(sq, limit * 3)
+            if sender:
+                s = sender.lower()
+                items = [m for m in items if s in (mbox(m.sender) or "").lower()]
+            if items or not sender:
+                return [msg_summary(m) for m in items[:limit]]
+        except Exception as e:  # noqa: BLE001
+            log.info("Ricerca lato server non riuscita (%s), uso il filtro locale", e)
+
+        out, scanned = [], 0
+        t, s = (text or "").lower(), (sender or "").lower()
+        for m in fetch(qs, 1000, ("body",)):
+            scanned += 1
+            if s and s not in (mbox(m.sender) or "").lower():
+                continue
+            if t and t not in (m.subject or "").lower() and t not in body_text(m).lower():
+                continue
+            out.append(msg_summary(m))
+            if len(out) >= limit:
+                break
+        return out
+
+    return await run(_do)
+
+
+@mcp.tool(annotations=RO)
+async def read_email(message_id: str, mark_as_read: bool = False) -> dict:
+    """Legge un messaggio completo (testo, destinatari, allegati).
+
+    message_id: il campo ref restituito dalla ricerca (8 caratteri), oppure l'id completo.
+    """
+    def _do():
+        m = get_item(message_id)
+        if mark_as_read and not m.is_read:
+            m.is_read = True
+            m.save(update_fields=["is_read"])
+        return {
+            **msg_summary(m),
+            "to": mailboxes(m.to_recipients),
+            "cc": mailboxes(m.cc_recipients),
+            "reply_to": mailboxes(getattr(m, "reply_to", None)),
+            "body": body_text(m),
+            "attachments": [
+                {"name": a.name, "size": getattr(a, "size", None),
+                 "content_type": getattr(a, "content_type", None),
+                 "attachment_id": a.attachment_id.id if a.attachment_id else None}
+                for a in (m.attachments or [])
+            ],
+        }
+    return await run(_do)
+
+
+@mcp.tool(annotations=RO)
+async def read_attachment_text(message_id: str, attachment_name: str) -> dict:
+    """Restituisce il contenuto di un allegato di testo (txt, csv, html, xml, json, ics, eml)."""
+    def _do():
+        m = get_item(message_id)
+        for a in m.attachments or []:
+            if a.name == attachment_name:
+                if not isinstance(a, FileAttachment):
+                    return {"name": a.name, "note": "allegato di tipo messaggio, aprilo con read_email"}
+                data = a.content or b""
+                ctype = (a.content_type or "").lower()
+                textual = ctype.startswith("text/") or a.name.lower().rsplit(".", 1)[-1] in {
+                    "txt", "csv", "html", "htm", "xml", "json", "ics", "eml", "md", "log"}
+                if not textual:
+                    return {"name": a.name, "size": len(data), "content_type": ctype,
+                            "note": "allegato non di testo: non leggibile da qui"}
+                text = data.decode("utf-8", errors="replace")
+                if ctype in ("text/html",) or a.name.lower().endswith((".html", ".htm")):
+                    text = html_to_text(text)
+                return {"name": a.name, "text": text[:MAX_BODY_CHARS]}
+        raise ValueError(f"Allegato '{attachment_name}' non trovato")
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def send_email(
+    to: list[str],
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    is_html: bool = False,
+    from_address: str | None = None,
+) -> dict:
+    """Invia subito un nuovo messaggio (copia in Posta inviata).
+
+    Chiedi sempre conferma all'utente prima di usarlo. from_address: mittente
+    alternativo, solo tra quelli abilitati in SEND_AS (es. info@example.com).
+    """
+    def _do():
+        m = Message(account=account(), folder=account().sent, subject=subject,
+                    body=make_body(body, is_html), to_recipients=addr_list(to),
+                    cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
+        author = check_from(from_address)
+        if author:
+            m.author = author
+        m.send_and_save()
+        return {"status": "inviato", "subject": subject, "to": to,
+                "from": from_address or mailbox()}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def create_draft(
+    to: list[str],
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    is_html: bool = False,
+    from_address: str | None = None,
+) -> dict:
+    """Crea una bozza in Bozze senza inviarla (l'utente la rivede e la invia da Outlook)."""
+    def _do():
+        m = Message(account=account(), folder=account().drafts, subject=subject,
+                    body=make_body(body, is_html), to_recipients=addr_list(to),
+                    cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
+        author = check_from(from_address)
+        if author:
+            m.author = author
+        m.save()
+        return {"status": "bozza salvata", "ref": ref_for(m.id), "id": m.id, "subject": subject}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def reply_email(
+    message_id: str,
+    body: str,
+    reply_all: bool = False,
+    draft_only: bool = False,
+    is_html: bool = False,
+) -> dict:
+    """Risponde a un messaggio citando l'originale. Con draft_only=True salva solo la bozza.
+
+    Chiedi conferma all'utente prima di inviare.
+    """
+    def _do():
+        m = get_item(message_id)
+        subj = m.subject or ""
+        if not re.match(r"^(re|r)\s*:", subj, re.I):
+            subj = f"R: {subj}"
+        b = make_body(body, is_html)
+        author = check_from(None)
+        if reply_all:
+            r = m.create_reply_all(subject=subj, body=b, author=author)
+        else:
+            r = m.create_reply(subject=subj, body=b, author=author)
+        if draft_only:
+            r.save(account().drafts)
+            return {"status": "bozza di risposta salvata", "subject": subj}
+        r.send()
+        return {"status": "risposta inviata", "subject": subj, "reply_all": reply_all}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def forward_email(message_id: str, to: list[str], body: str = "", is_html: bool = False) -> dict:
+    """Inoltra un messaggio (con i suoi allegati) ai destinatari indicati. Chiedi conferma prima."""
+    def _do():
+        m = get_item(message_id)
+        subj = m.subject or ""
+        if not re.match(r"^(fw|fwd|i)\s*:", subj, re.I):
+            subj = f"I: {subj}"
+        f = m.create_forward(subject=subj, body=make_body(body, is_html), to_recipients=addr_list(to))
+        f.author = check_from(None)
+        f.send()
+        return {"status": "inoltrato", "subject": subj, "to": to}
+    return await run(_do)
+
+
+@write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                        idempotentHint=True, openWorldHint=False))
+async def mark_email(message_id: str, is_read: bool = True) -> dict:
+    """Segna un messaggio come letto (is_read=True) o da leggere (False)."""
+    def _do():
+        m = get_item(message_id)
+        m.is_read = is_read
+        m.save(update_fields=["is_read"])
+        return {"status": "ok", "is_read": is_read}
+    return await run(_do)
+
+
+@write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def move_email(message_id: str, folder: str) -> dict:
+    """Sposta un messaggio in un'altra cartella (nome o percorso)."""
+    def _do():
+        m = get_item(message_id)
+        f = resolve_folder(folder)
+        m.move(f)
+        return {"status": "spostato", "folder": folder_path(f)}
+    return await run(_do)
+
+
+@write_tool(annotations=DESTRUCTIVE)
+async def delete_email(message_id: str) -> dict:
+    """Sposta un messaggio in Posta eliminata (recuperabile). Chiedi conferma prima."""
+    def _do():
+        m = get_item(message_id)
+        m.move_to_trash()
+        return {"status": "spostato in Posta eliminata"}
+    return await run(_do)
+
+
+# ----- calendario
+
+
+def event_dict(e) -> dict:
+    return {
+        "ref": ref_for(e.id),
+        "id": e.id,
+        "subject": e.subject,
+        "start": iso(e.start),
+        "end": iso(e.end),
+        "all_day": e.is_all_day,
+        "location": e.location,
+        "organizer": mbox(e.organizer),
+        "attendees": [mbox(a.mailbox) for a in (e.required_attendees or []) if a.mailbox],
+    }
+
+
+@mcp.tool(annotations=RO)
+async def list_events(start: str, end: str | None = None, limit: int = 50) -> list[dict]:
+    """Elenca gli appuntamenti tra start ed end (date ISO; end di default = start + 7 giorni).
+    Le ricorrenze vengono espanse."""
+    def _do():
+        s = parse_dt(start)
+        e = parse_dt(end, end_of_day=True) if end else s + dt.timedelta(days=7)
+        items = account().calendar.view(start=s, end=e).only(
+            "id", "changekey", "subject", "start", "end", "is_all_day", "location",
+            "organizer", "required_attendees")
+        return [event_dict(x) for x in list(items)[: max(1, min(limit, 200))]]
+    return await run(_do)
+
+
+@mcp.tool(annotations=RO)
+async def read_event(event_id: str) -> dict:
+    """Dettagli di un appuntamento, compresa la descrizione."""
+    def _do():
+        e = get_item(event_id)
+        return {**event_dict(e), "body": body_text(e),
+                "optional_attendees": [mbox(a.mailbox) for a in (e.optional_attendees or []) if a.mailbox],
+                "reminder_minutes": e.reminder_minutes_before_start if e.reminder_is_set else None}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def create_event(
+    subject: str,
+    start: str,
+    end: str | None = None,
+    all_day: bool = False,
+    location: str | None = None,
+    body: str | None = None,
+    attendees: list[str] | None = None,
+    optional_attendees: list[str] | None = None,
+    reminder_minutes: int | None = 15,
+) -> dict:
+    """Crea un appuntamento. start/end ISO, es. 2026-12-03T15:00 (end default: +1 ora).
+    Per un evento di tutto il giorno usa all_day=True e date semplici (end = giorno dopo l'ultimo).
+    attendees = invitati obbligatori, optional_attendees = facoltativi (per conoscenza).
+    Se ci sono invitati parte l'invito: chiedi conferma prima."""
+    def _do():
+        if all_day:
+            s = parse_date(start)
+            e = parse_date(end) if end else s + dt.timedelta(days=1)
+        else:
+            s = parse_dt(start)
+            e = parse_dt(end) if end else s + dt.timedelta(hours=1)
+        item = CalendarItem(
+            account=account(), folder=account().calendar, subject=subject,
+            start=s, end=e, is_all_day=all_day, location=location,
+            body=make_body(body, False) if body else None,
+            required_attendees=attendees or None,
+            optional_attendees=optional_attendees or None,
+            reminder_is_set=reminder_minutes is not None,
+            reminder_minutes_before_start=reminder_minutes or 0,
+        )
+        item.save(send_meeting_invitations="SendToAllAndSaveCopy" if (attendees or optional_attendees) else "SendToNone")
+        return {"status": "creato", **event_dict(item)}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def update_event(
+    event_id: str,
+    subject: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    location: str | None = None,
+    body: str | None = None,
+    add_attendees: list[str] | None = None,
+    add_optional_attendees: list[str] | None = None,
+    remove_attendees: list[str] | None = None,
+) -> dict:
+    """Modifica un appuntamento esistente (solo i campi indicati).
+    add_attendees = aggiunge invitati obbligatori, add_optional_attendees = aggiunge
+    invitati facoltativi (per conoscenza), remove_attendees = toglie invitati (indirizzi email).
+    Se cambiano solo gli invitati, l'invito parte solo a chi e' stato aggiunto o tolto;
+    se cambiano anche orario o altro, l'aggiornamento arriva a tutti. Chiedi conferma prima."""
+    def _do():
+        e = get_item(event_id)
+        fields = []
+        if subject is not None:
+            e.subject = subject; fields.append("subject")
+        if start is not None:
+            e.start = parse_date(start) if e.is_all_day else parse_dt(start); fields.append("start")
+        if end is not None:
+            e.end = parse_date(end) if e.is_all_day else parse_dt(end); fields.append("end")
+        if location is not None:
+            e.location = location; fields.append("location")
+        if body is not None:
+            e.body = make_body(body, False); fields.append("body")
+        def _emails(lst):
+            return {(a.mailbox.email_address or "").lower() for a in (lst or [])}
+
+        att_changed = False
+        for campo, nuovi in (("required_attendees", add_attendees),
+                             ("optional_attendees", add_optional_attendees)):
+            if not nuovi:
+                continue
+            presenti = _emails(e.required_attendees) | _emails(e.optional_attendees)
+            lista = list(getattr(e, campo) or [])
+            aggiunti = [a.strip() for a in nuovi if a.strip() and a.strip().lower() not in presenti]
+            if aggiunti:
+                lista += [Attendee(mailbox=Mailbox(email_address=a)) for a in aggiunti]
+                setattr(e, campo, lista)
+                fields.append(campo)
+                att_changed = True
+        togli = {a.strip().lower() for a in (remove_attendees or []) if a.strip()}
+        if togli:
+            for campo in ("required_attendees", "optional_attendees"):
+                lista = list(getattr(e, campo) or [])
+                resto = [a for a in lista if (a.mailbox.email_address or "").lower() not in togli]
+                if len(resto) != len(lista):
+                    setattr(e, campo, resto or None)
+                    if campo not in fields:
+                        fields.append(campo)
+                    att_changed = True
+        if not fields:
+            return {"status": "niente da modificare"}
+        has_att = bool(e.required_attendees or e.optional_attendees)
+        solo_invitati = att_changed and set(fields) <= {"required_attendees", "optional_attendees"}
+        if not (has_att or att_changed):
+            invio = "SendToNone"
+        elif solo_invitati:
+            invio = "SendToChangedAndSaveCopy"
+        else:
+            invio = "SendToAllAndSaveCopy"
+        e.save(update_fields=fields, send_meeting_invitations=invio)
+        return {"status": "modificato", **event_dict(e)}
+    return await run(_do)
+
+
+@write_tool(annotations=DESTRUCTIVE)
+async def delete_event(event_id: str) -> dict:
+    """Cancella un appuntamento (lo sposta in Posta eliminata). Chiedi conferma prima."""
+    def _do():
+        e = get_item(event_id)
+        e.move_to_trash()
+        return {"status": "appuntamento cancellato", "subject": e.subject}
+    return await run(_do)
+
+
+# ----- attività
+
+
+def task_dict(t) -> dict:
+    return {"ref": ref_for(t.id), "id": t.id, "subject": t.subject, "status": t.status,
+            "due_date": iso(t.due_date),
+            "percent_complete": float(t.percent_complete) if t.percent_complete is not None else None,
+            "importance": t.importance}
+
+
+@mcp.tool(annotations=RO)
+async def list_tasks(include_completed: bool = False, limit: int = 50) -> list[dict]:
+    """Elenca le attività (di default solo quelle non completate)."""
+    def _do():
+        out = []
+        for t in account().tasks.all().only(
+                "id", "changekey", "subject", "status", "due_date", "percent_complete", "importance"):
+            if not isinstance(t, Task):
+                continue
+            if not include_completed and t.status == "Completed":
+                continue
+            out.append(task_dict(t))
+        out.sort(key=lambda x: (x["due_date"] is None, x["due_date"] or ""))
+        return out[: max(1, min(limit, 200))]
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def create_task(subject: str, due_date: str | None = None, body: str | None = None,
+                      importance: str = "Normal") -> dict:
+    """Crea un'attività. due_date ISO (es. 2026-12-10). importance: Low, Normal, High."""
+    def _do():
+        t = Task(account=account(), folder=account().tasks, subject=subject,
+                 due_date=parse_date(due_date) if due_date else None,
+                 body=body or None, importance=importance)
+        t.save()
+        return {"status": "creata", **task_dict(t)}
+    return await run(_do)
+
+
+@write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                        idempotentHint=True, openWorldHint=False))
+async def complete_task(task_id: str) -> dict:
+    """Segna un'attività come completata."""
+    def _do():
+        t = get_item(task_id)
+        t.status = "Completed"
+        t.percent_complete = 100
+        t.save(update_fields=["status", "percent_complete"])
+        return {"status": "completata", "subject": t.subject}
+    return await run(_do)
+
+
+# ----- contatti
+
+
+@mcp.tool(annotations=RO)
+async def search_contacts(query: str, limit: int = 20) -> list[dict]:
+    """Cerca un nome o un indirizzo nei contatti personali e nella rubrica del server (GAL)."""
+    def _do():
+        q = query.lower()
+        out, seen = [], set()
+        for c in account().contacts.all().only("display_name", "email_addresses", "phone_numbers",
+                                                "company_name"):
+            if not isinstance(c, Contact):
+                continue
+            # niente indirizzi interni del vecchio Exchange (/o=...)
+            emails = [e.email for e in (c.email_addresses or []) if e.email and not e.email.startswith("/")]
+            if q in (c.display_name or "").lower() or any(q in e.lower() for e in emails):
+                out.append({"name": c.display_name, "emails": emails, "company": c.company_name,
+                            "phones": [p.phone_number for p in (c.phone_numbers or []) if p.phone_number],
+                            "source": "contatti"})
+                seen.update(e.lower() for e in emails)
+        try:
+            for r in account().protocol.resolve_names([query], return_full_contact_data=False):
+                if isinstance(r, Exception):
+                    continue
+                m = r if isinstance(r, Mailbox) else getattr(r, "mailbox", r)
+                if m.email_address and m.email_address.lower() not in seen:
+                    out.append({"name": m.name, "emails": [m.email_address], "source": "rubrica server"})
+                    seen.add(m.email_address.lower())
+        except Exception as e:  # noqa: BLE001
+            log.info("resolve_names non disponibile: %s", e)
+        return out[: max(1, min(limit, 100))]
+    return await run(_do)
+
+
+# ---------------------------------------------------------------- avvio
+
+class SecretRouter:
+    """Middleware ASGI: accetta solo /<segreto>/mcp, sceglie la casella in base al
+    segreto e passa la richiesta a FastMCP come /mcp. Tutto il resto: 404."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if path == "/health":
+            return await self.app(scope, receive, send)
+        parts = path.strip("/").split("/")
+        if (len(parts) == 1 or (len(parts) == 2 and parts[1] == "mcp")) and parts[0] in MAILBOXES:
+            scope = dict(scope, path="/mcp", raw_path=b"/mcp")
+            sec = parts[0]
+            level = ACCESS.get(sec, "full")
+            hdr = dict(scope.get("headers") or []).get(b"x-mcp-access", b"")
+            claimed = hdr.decode("latin-1").strip().lower() or "full"
+            if claimed != level:
+                log.warning("client %s: dichiarato %r ma il segreto e' %r, rifiutato",
+                            LABEL.get(sec, "mcp_mailboxes"), claimed, level)
+                return await PlainTextResponse("Forbidden", status_code=403)(scope, receive, send)
+            token = CURRENT.set(MAILBOXES[sec])
+            atoken = CURRENT_ACCESS.set(level)
+            ltoken = CURRENT_LABEL.set(LABEL.get(sec, "mcp_mailboxes"))
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                CURRENT_LABEL.reset(ltoken)
+                CURRENT_ACCESS.reset(atoken)
+                CURRENT.reset(token)
+        await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    log.info("grommunio-mcp in ascolto sulla porta %s (invio come: %s)",
+             MCP_PORT, ", ".join(SEND_AS) or "-")
+    for sec, mb in MAILBOXES.items():
+        log.info("client %s: casella %s, accesso %s",
+                 LABEL.get(sec, "mcp_mailboxes"), mb, ACCESS.get(sec, "full"))
+    # access_log spento: l'URL contiene il segreto e non deve finire nei log
+    uvicorn.run(SecretRouter(mcp.streamable_http_app()), host="0.0.0.0", port=MCP_PORT,
+                log_level=os.environ.get("LOG_LEVEL", "INFO").lower(), access_log=False,
+                proxy_headers=True, forwarded_allow_ips="*")

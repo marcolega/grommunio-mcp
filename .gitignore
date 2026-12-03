@@ -1,0 +1,8 @@
+# segreti e password: mai nel repository
+.env
+.env.*
+!.env.example
+*.bak*
+
+__pycache__/
+*.pyc
