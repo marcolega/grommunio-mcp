@@ -22,6 +22,13 @@ from typing import Any
 import anyio
 import base64
 import binascii
+import http.client
+import ipaddress
+import socket
+import ssl
+import time
+import urllib.parse
+from email.message import Message as _MimeHeaders
 import mimetypes
 from exchangelib import (
     BASIC,
@@ -70,6 +77,8 @@ SEND_AS = [a.strip().lower() for a in os.environ.get("SEND_AS", "").split(",") i
 MAX_BODY_CHARS = int(os.environ.get("MAX_BODY_CHARS", "20000"))
 # dimensione massima complessiva degli allegati di un messaggio in uscita (MB)
 MAX_ATTACH_MB = float(os.environ.get("MAX_ATTACH_MB", "20"))
+# allegati scaricati da Internet dal container (attach_url); false per disattivarli
+ATTACH_URL_ENABLED = os.environ.get("ATTACH_URL_ENABLED", "true").lower() == "true"
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -408,8 +417,127 @@ def _decode_b64(name: str, data: str) -> bytes:
         raise ValueError(f"Allegato '{name}': base64 non valido ({e})") from e
 
 
+# ---------------------------------------------------------------- allegati da URL
+# Il container scarica il file da Internet. Protezioni contro l'uso del container
+# per leggere la rete locale (SSRF): solo http/https, solo indirizzi IP pubblici
+# (controllati dopo la risoluzione DNS e a ogni redirect, con connessione fissata
+# all'IP controllato), massimo 5 redirect, timeout, interruzione oltre il limite.
+URL_TIMEOUT = 60          # secondi per operazione di rete
+URL_DEADLINE = 180        # secondi complessivi per un download
+URL_MAX_REDIRECTS = 5
+
+
+def _public_ip(host: str, port: int) -> str:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Nome '{host}' non risolto ({e})") from e
+    ips = []
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise ValueError(f"'{host}' punta a un indirizzo non pubblico ({ip}): non consentito")
+        ips.append(str(ip))
+    if not ips:
+        raise ValueError(f"Nessun indirizzo per '{host}'")
+    return ips[0]
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._ip = ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+
+    def connect(self):
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _filename(url: str, headers, ctype: str) -> str:
+    name = ""
+    cd = headers.get("Content-Disposition")
+    if cd:
+        h = _MimeHeaders()
+        h["Content-Disposition"] = cd
+        name = h.get_filename() or ""
+    if not name:
+        name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+    name = os.path.basename(name.replace("\\", "/")).strip() or "download"
+    if "." not in name:
+        name += mimetypes.guess_extension(ctype or "") or ""
+    return name[:150]
+
+
+def download_url(url: str, budget: int) -> FileAttachment:
+    """Scarica url (massimo budget byte) e restituisce l'allegato."""
+    start = time.monotonic()
+    current = url.strip()
+    for _ in range(URL_MAX_REDIRECTS + 1):
+        u = urllib.parse.urlsplit(current)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError(f"Indirizzo non valido: {current} (solo http e https)")
+        if u.username or u.password:
+            raise ValueError("Indirizzi con utente e password non consentiti")
+        port = u.port or (443 if u.scheme == "https" else 80)
+        ip = _public_ip(u.hostname, port)
+        cls = _PinnedHTTPS if u.scheme == "https" else _PinnedHTTP
+        conn = cls(u.hostname, port, ip, URL_TIMEOUT)
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        try:
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.4", "Accept": "*/*",
+                                               "Accept-Encoding": "identity"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308):
+                loc = r.getheader("Location")
+                if not loc:
+                    raise ValueError(f"Redirect senza destinazione da {current}")
+                current = urllib.parse.urljoin(current, loc)
+                continue
+            if r.status != 200:
+                raise ValueError(f"Download di {current} fallito: HTTP {r.status} {r.reason}")
+            length = r.getheader("Content-Length")
+            if length and length.isdigit() and int(length) > budget:
+                raise ValueError(f"File troppo grande ({int(length) / 1048576:.1f} MB): "
+                                 f"massimo {MAX_ATTACH_MB:g} MB per messaggio")
+            chunks, size = [], 0
+            while True:
+                if time.monotonic() - start > URL_DEADLINE:
+                    raise ValueError(f"Download di {current} troppo lento (oltre {URL_DEADLINE} s)")
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > budget:
+                    raise ValueError(f"File troppo grande: massimo {MAX_ATTACH_MB:g} MB per messaggio")
+                chunks.append(chunk)
+            ctype = (r.getheader("Content-Type") or "").split(";")[0].strip().lower()
+            name = _filename(current, r.headers, ctype)
+            ctype = ctype or mimetypes.guess_type(name)[0] or "application/octet-stream"
+            log.info("allegato scaricato: %s (%d byte) da %s", name, size, u.hostname)
+            return FileAttachment(name=name, content=b"".join(chunks), content_type=ctype)
+        except (OSError, http.client.HTTPException) as e:
+            raise ValueError(f"Download di {current} fallito: {e}") from e
+        finally:
+            conn.close()
+    raise ValueError(f"Troppi redirect (oltre {URL_MAX_REDIRECTS})")
+
+
 def build_attachments(attachments: list[NewAttachment] | None,
-                      attach_from: list[ExistingAttachment] | None) -> list[FileAttachment]:
+                      attach_from: list[ExistingAttachment] | None,
+                      attach_url: list[str] | None = None) -> list[FileAttachment]:
     """Prepara gli allegati e controlla il limite complessivo MAX_ATTACH_MB."""
     out: list[FileAttachment] = []
     for a in attachments or []:
@@ -431,6 +559,11 @@ def build_attachments(attachments: list[NewAttachment] | None,
             raise ValueError(f"'{e.attachment_name}' è un messaggio allegato: per rimandarlo usa forward_email")
         out.append(FileAttachment(name=found.name, content=found.content or b"",
                                   content_type=found.content_type or "application/octet-stream"))
+    limit = int(MAX_ATTACH_MB * 1024 * 1024)
+    if attach_url and not ATTACH_URL_ENABLED:
+        raise ValueError("Allegati da URL disattivati (ATTACH_URL_ENABLED=false)")
+    for url in attach_url or []:
+        out.append(download_url(url, limit - sum(len(x.content) for x in out)))
     total = sum(len(x.content) for x in out)
     if total > MAX_ATTACH_MB * 1024 * 1024:
         raise ValueError(f"Allegati troppo grandi: {total / 1048576:.1f} MB, massimo {MAX_ATTACH_MB:g} MB")
@@ -758,6 +891,7 @@ async def send_email(
     from_address: str | None = None,
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
+    attach_url: list[str] | None = None,
 ) -> dict:
     """Invia subito un nuovo messaggio (copia in Posta inviata).
 
@@ -765,10 +899,12 @@ async def send_email(
     alternativo, solo tra quelli abilitati in SEND_AS (es. info@example.com).
     attachments: file nuovi [{name, content_base64, content_type?}].
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
+    (usalo per mandare file trovati sul web, senza passarne il contenuto).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from)
+        atts = build_attachments(attachments, attach_from, attach_url)
         folder = account().drafts if atts else account().sent
         m = Message(account=account(), folder=folder, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
@@ -797,14 +933,17 @@ async def create_draft(
     from_address: str | None = None,
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
+    attach_url: list[str] | None = None,
 ) -> dict:
     """Crea una bozza in Bozze senza inviarla (l'utente la rivede e la invia da Outlook).
     attachments: file nuovi [{name, content_base64, content_type?}].
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
+    (usalo per mandare file trovati sul web, senza passarne il contenuto).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from)
+        atts = build_attachments(attachments, attach_from, attach_url)
         m = Message(account=account(), folder=account().drafts, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
                     cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
@@ -827,16 +966,19 @@ async def reply_email(
     is_html: bool = False,
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
+    attach_url: list[str] | None = None,
 ) -> dict:
     """Risponde a un messaggio citando l'originale. Con draft_only=True salva solo la bozza.
 
     Chiedi conferma all'utente prima di inviare.
     attachments: file nuovi [{name, content_base64, content_type?}].
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
+    (usalo per mandare file trovati sul web, senza passarne il contenuto).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from)
+        atts = build_attachments(attachments, attach_from, attach_url)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(re|r)\s*:", subj, re.I):
@@ -868,15 +1010,18 @@ async def forward_email(
     is_html: bool = False,
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
+    attach_url: list[str] | None = None,
 ) -> dict:
     """Inoltra un messaggio (con i suoi allegati) ai destinatari indicati. Chiedi conferma prima.
 
     attachments: file nuovi [{name, content_base64, content_type?}].
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
+    (usalo per mandare file trovati sul web, senza passarne il contenuto).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).  Si aggiungono a quelli dell'originale.
     """
     def _do():
-        atts = build_attachments(attachments, attach_from)
+        atts = build_attachments(attachments, attach_from, attach_url)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(fw|fwd|i)\s*:", subj, re.I):
