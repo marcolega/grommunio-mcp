@@ -497,7 +497,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.4", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.5", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -715,7 +715,7 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
-NO_DELETE_TOOLS = {"move_email", "delete_email", "delete_event"}
+NO_DELETE_TOOLS = {"move_email", "delete_email", "delete_event", "delete_task"}
 
 
 def check_access(fn):
@@ -1263,11 +1263,58 @@ async def create_task(subject: str, due_date: str | None = None, body: str | Non
                       importance: str = "Normal") -> dict:
     """Crea un'attività. due_date ISO (es. 2026-12-10). importance: Low, Normal, High."""
     def _do():
+        imp = IMPORTANCE.get((importance or "Normal").strip().lower())
+        if not imp:
+            raise ValueError("importance non valida: usa Low, Normal o High")
         t = Task(account=account(), folder=account().tasks, subject=subject,
                  due_date=parse_date(due_date) if due_date else None,
-                 body=body or None, importance=importance)
+                 body=body or None, importance=imp)
         t.save()
         return {"status": "creata", **task_dict(t)}
+    return await run(_do)
+
+
+IMPORTANCE = {"low": "Low", "bassa": "Low", "normal": "Normal", "normale": "Normal",
+              "high": "High", "alta": "High"}
+
+
+@write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                        idempotentHint=True, openWorldHint=False))
+async def update_task(task_id: str, subject: str | None = None, due_date: str | None = None,
+                      importance: str | None = None, body: str | None = None) -> dict:
+    """Modifica un'attività: cambia solo i campi indicati.
+
+    task_id: il ref restituito da list_tasks. subject: nuovo titolo.
+    due_date: scadenza ISO (es. 2026-12-10); stringa vuota "" per toglierla.
+    importance: Low, Normal o High (anche bassa, normale, alta).
+    body: note, sostituiscono le precedenti; stringa vuota "" per cancellarle.
+    """
+    def _do():
+        t = get_item(task_id)
+        if not isinstance(t, Task):
+            raise ValueError("L'elemento indicato non è un'attività")
+        fields = []
+        if subject is not None:
+            if not subject.strip():
+                raise ValueError("Il titolo non può essere vuoto")
+            t.subject = subject.strip()
+            fields.append("subject")
+        if due_date is not None:
+            t.due_date = parse_date(due_date) if due_date.strip() else None
+            fields.append("due_date")
+        if importance is not None:
+            imp = IMPORTANCE.get(importance.strip().lower())
+            if not imp:
+                raise ValueError("importance non valida: usa Low, Normal o High")
+            t.importance = imp
+            fields.append("importance")
+        if body is not None:
+            t.body = body if body.strip() else None
+            fields.append("body")
+        if not fields:
+            raise ValueError("Nessun campo da modificare")
+        t.save(update_fields=fields)
+        return {"status": "modificata", "changed": fields, **task_dict(t)}
     return await run(_do)
 
 
@@ -1281,6 +1328,18 @@ async def complete_task(task_id: str) -> dict:
         t.percent_complete = 100
         t.save(update_fields=["status", "percent_complete"])
         return {"status": "completata", "subject": t.subject}
+    return await run(_do)
+
+
+@write_tool(annotations=DESTRUCTIVE)
+async def delete_task(task_id: str) -> dict:
+    """Cancella un'attività (la sposta in Posta eliminata). Chiedi conferma prima."""
+    def _do():
+        t = get_item(task_id)
+        if not isinstance(t, Task):
+            raise ValueError("L'elemento indicato non è un'attività")
+        t.move_to_trash()
+        return {"status": "attività cancellata", "subject": t.subject}
     return await run(_do)
 
 
