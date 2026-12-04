@@ -49,6 +49,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 - `update_event` può aggiungere invitati (`add_attendees`, `add_optional_attendees`) o toglierli (`remove_attendees`). Se cambiano solo gli invitati, l'invito parte solo a chi è stato aggiunto o tolto.
 - `delete_email` e `delete_event` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
+- `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
 
 ## Sicurezza: livelli per client
 
@@ -113,7 +114,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.2 . && \
+sudo docker build -t grommunio-mcp:1.3 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -121,7 +122,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.2 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.3 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -135,7 +136,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.2`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.3`) deve essere quello appena costruito.
 
 Verifica:
 
@@ -218,5 +219,6 @@ Se cambi la password dell'account di servizio, aggiornala in `EWS_PASSWORD` e fa
 
 - **Date MAPI**: grommunio non restituisce sempre `DateTimeReceived/Sent`, quindi il server legge le proprietà MAPI usate da Outlook. grommunio le scrive con 7 cifre decimali (`…30.522427100Z`), che `exchangelib` non riconosce: `server.py` toglie i decimali prima di interpretarle. Se il server rifiuta comunque quelle proprietà, la lettura riprova senza.
 - **Ricerca**: se il filtro lato server non funziona, ripiega su una ricerca locale sugli ultimi 1000 messaggi.
-- **Allegati**: si leggono solo quelli di testo (txt, csv, html, ics…), non PDF né Office.
+- **Allegati in lettura**: si leggono solo quelli di testo (txt, csv, html, ics…), non PDF né Office.
+- **Allegati in uscita**: il messaggio viene prima salvato in Bozze, poi gli si aggiungono gli allegati e infine viene inviato (copia in Posta inviata). È la sequenza che funziona con qualsiasi server EWS. In base64 un file pesa circa un terzo in più, quindi 20 MB di allegati sono circa 27 MB di richiesta: per questo nginx ha `client_max_body_size 30m` e il container `mem_limit: 512m`.
 - **Variabili superate**: `MCP_SECRET` e `MCP_MAILBOXES` sono ancora accettate per compatibilità, sempre con livello `full`. Preferisci le righe `CLIENT_*`.

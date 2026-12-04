@@ -20,6 +20,9 @@ from html.parser import HTMLParser
 from typing import Any
 
 import anyio
+import base64
+import binascii
+import mimetypes
 from exchangelib import (
     BASIC,
     DELEGATE,
@@ -44,6 +47,7 @@ from exchangelib.properties import ItemId
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
@@ -64,6 +68,8 @@ MCP_PORT = int(os.environ.get("MCP_PORT", "8090"))
 # indirizzi "Da" ammessi oltre alla casella principale, separati da virgola
 SEND_AS = [a.strip().lower() for a in os.environ.get("SEND_AS", "").split(",") if a.strip()]
 MAX_BODY_CHARS = int(os.environ.get("MAX_BODY_CHARS", "20000"))
+# dimensione massima complessiva degli allegati di un messaggio in uscita (MB)
+MAX_ATTACH_MB = float(os.environ.get("MAX_ATTACH_MB", "20"))
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -377,6 +383,80 @@ def get_item(item_id: str):
     return items[0]
 
 
+# ---------------------------------------------------------------- allegati in uscita
+class NewAttachment(BaseModel):
+    """File da allegare, passato per contenuto."""
+    name: str = Field(description="Nome del file con estensione, es. preventivo.pdf")
+    content_base64: str = Field(description="Contenuto del file codificato in base64")
+    content_type: str | None = Field(default=None, description="Tipo MIME; se assente si ricava dall'estensione")
+
+
+class ExistingAttachment(BaseModel):
+    """Allegato già presente in un messaggio della casella, da riusare."""
+    message_id: str = Field(description="ref (o id completo) del messaggio che contiene l'allegato")
+    attachment_name: str = Field(description="Nome esatto dell'allegato, come restituito da read_email")
+
+
+def _decode_b64(name: str, data: str) -> bytes:
+    d = (data or "").strip()
+    if d.startswith("data:") and "," in d:          # accetta anche data:...;base64,....
+        d = d.split(",", 1)[1]
+    d = "".join(d.split())
+    try:
+        return base64.b64decode(d, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError(f"Allegato '{name}': base64 non valido ({e})") from e
+
+
+def build_attachments(attachments: list[NewAttachment] | None,
+                      attach_from: list[ExistingAttachment] | None) -> list[FileAttachment]:
+    """Prepara gli allegati e controlla il limite complessivo MAX_ATTACH_MB."""
+    out: list[FileAttachment] = []
+    for a in attachments or []:
+        if isinstance(a, dict):
+            a = NewAttachment(**a)
+        name = os.path.basename(a.name.strip()) or "allegato"
+        data = _decode_b64(name, a.content_base64)
+        ctype = a.content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+        out.append(FileAttachment(name=name, content=data, content_type=ctype))
+    for e in attach_from or []:
+        if isinstance(e, dict):
+            e = ExistingAttachment(**e)
+        src = get_item(e.message_id)
+        found = next((x for x in (src.attachments or []) if x.name == e.attachment_name), None)
+        if found is None:
+            names = ", ".join(x.name for x in (src.attachments or [])) or "nessuno"
+            raise ValueError(f"Allegato '{e.attachment_name}' non trovato (presenti: {names})")
+        if not isinstance(found, FileAttachment):
+            raise ValueError(f"'{e.attachment_name}' è un messaggio allegato: per rimandarlo usa forward_email")
+        out.append(FileAttachment(name=found.name, content=found.content or b"",
+                                  content_type=found.content_type or "application/octet-stream"))
+    total = sum(len(x.content) for x in out)
+    if total > MAX_ATTACH_MB * 1024 * 1024:
+        raise ValueError(f"Allegati troppo grandi: {total / 1048576:.1f} MB, massimo {MAX_ATTACH_MB:g} MB")
+    return out
+
+
+def attach_and_finish(item, atts: list[FileAttachment], send: bool) -> None:
+    """Item già salvato in Bozze: aggiunge gli allegati e, se richiesto, lo invia
+    (copia in Posta inviata). Prima salvare e poi allegare funziona con ogni server EWS."""
+    if atts:
+        item.attach(atts)
+    if send:
+        item.send(save_copy=True, copy_to_folder=account().sent)
+
+
+def saved_draft(result):
+    """Da risultato di save() di una risposta/inoltro al messaggio in Bozze."""
+    rid = getattr(result, "id", None)
+    if not rid:
+        raise RuntimeError("Il server non ha restituito l'id della bozza")
+    items = list(account().fetch(ids=[ItemId(id=rid, changekey=getattr(result, "changekey", None))]))
+    if not items or isinstance(items[0], Exception):
+        raise RuntimeError(f"Bozza non trovata: {items[0] if items else rid}")
+    return items[0]
+
+
 def check_from(from_address: str | None) -> Mailbox | None:
     """Mittente da impostare. Con un account di servizio (delega) il mittente va
     sempre indicato, altrimenti grommunio usa l'account di servizio."""
@@ -676,22 +756,33 @@ async def send_email(
     bcc: list[str] | None = None,
     is_html: bool = False,
     from_address: str | None = None,
+    attachments: list[NewAttachment] | None = None,
+    attach_from: list[ExistingAttachment] | None = None,
 ) -> dict:
     """Invia subito un nuovo messaggio (copia in Posta inviata).
 
     Chiedi sempre conferma all'utente prima di usarlo. from_address: mittente
     alternativo, solo tra quelli abilitati in SEND_AS (es. info@example.com).
+    attachments: file nuovi [{name, content_base64, content_type?}].
+    attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        m = Message(account=account(), folder=account().sent, subject=subject,
+        atts = build_attachments(attachments, attach_from)
+        folder = account().drafts if atts else account().sent
+        m = Message(account=account(), folder=folder, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
                     cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
         author = check_from(from_address)
         if author:
             m.author = author
-        m.send_and_save()
+        if atts:
+            m.save()
+            attach_and_finish(m, atts, send=True)
+        else:
+            m.send_and_save()
         return {"status": "inviato", "subject": subject, "to": to,
-                "from": from_address or mailbox()}
+                "from": from_address or mailbox(), "attachments": [a.name for a in atts]}
     return await run(_do)
 
 
@@ -704,9 +795,16 @@ async def create_draft(
     bcc: list[str] | None = None,
     is_html: bool = False,
     from_address: str | None = None,
+    attachments: list[NewAttachment] | None = None,
+    attach_from: list[ExistingAttachment] | None = None,
 ) -> dict:
-    """Crea una bozza in Bozze senza inviarla (l'utente la rivede e la invia da Outlook)."""
+    """Crea una bozza in Bozze senza inviarla (l'utente la rivede e la invia da Outlook).
+    attachments: file nuovi [{name, content_base64, content_type?}].
+    attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
+    """
     def _do():
+        atts = build_attachments(attachments, attach_from)
         m = Message(account=account(), folder=account().drafts, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
                     cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
@@ -714,7 +812,9 @@ async def create_draft(
         if author:
             m.author = author
         m.save()
-        return {"status": "bozza salvata", "ref": ref_for(m.id), "id": m.id, "subject": subject}
+        attach_and_finish(m, atts, send=False)
+        return {"status": "bozza salvata", "ref": ref_for(m.id), "id": m.id, "subject": subject,
+                "attachments": [a.name for a in atts]}
     return await run(_do)
 
 
@@ -725,12 +825,18 @@ async def reply_email(
     reply_all: bool = False,
     draft_only: bool = False,
     is_html: bool = False,
+    attachments: list[NewAttachment] | None = None,
+    attach_from: list[ExistingAttachment] | None = None,
 ) -> dict:
     """Risponde a un messaggio citando l'originale. Con draft_only=True salva solo la bozza.
 
     Chiedi conferma all'utente prima di inviare.
+    attachments: file nuovi [{name, content_base64, content_type?}].
+    attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
+        atts = build_attachments(attachments, attach_from)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(re|r)\s*:", subj, re.I):
@@ -741,26 +847,49 @@ async def reply_email(
             r = m.create_reply_all(subject=subj, body=b, author=author)
         else:
             r = m.create_reply(subject=subj, body=b, author=author)
-        if draft_only:
-            r.save(account().drafts)
-            return {"status": "bozza di risposta salvata", "subject": subj}
+        names = [a.name for a in atts]
+        if draft_only or atts:
+            d = saved_draft(r.save(account().drafts))
+            attach_and_finish(d, atts, send=not draft_only)
+            if draft_only:
+                return {"status": "bozza di risposta salvata", "subject": subj, "attachments": names}
+            return {"status": "risposta inviata", "subject": subj, "reply_all": reply_all,
+                    "attachments": names}
         r.send()
         return {"status": "risposta inviata", "subject": subj, "reply_all": reply_all}
     return await run(_do)
 
 
 @write_tool(annotations=WRITE)
-async def forward_email(message_id: str, to: list[str], body: str = "", is_html: bool = False) -> dict:
-    """Inoltra un messaggio (con i suoi allegati) ai destinatari indicati. Chiedi conferma prima."""
+async def forward_email(
+    message_id: str,
+    to: list[str],
+    body: str = "",
+    is_html: bool = False,
+    attachments: list[NewAttachment] | None = None,
+    attach_from: list[ExistingAttachment] | None = None,
+) -> dict:
+    """Inoltra un messaggio (con i suoi allegati) ai destinatari indicati. Chiedi conferma prima.
+
+    attachments: file nuovi [{name, content_base64, content_type?}].
+    attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
+    Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).  Si aggiungono a quelli dell'originale.
+    """
     def _do():
+        atts = build_attachments(attachments, attach_from)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(fw|fwd|i)\s*:", subj, re.I):
             subj = f"I: {subj}"
         f = m.create_forward(subject=subj, body=make_body(body, is_html), to_recipients=addr_list(to))
         f.author = check_from(None)
-        f.send()
-        return {"status": "inoltrato", "subject": subj, "to": to}
+        if atts:
+            d = saved_draft(f.save(account().drafts))
+            attach_and_finish(d, atts, send=True)
+        else:
+            f.send()
+        return {"status": "inoltrato", "subject": subj, "to": to,
+                "attachments_added": [a.name for a in atts]}
     return await run(_do)
 
 
