@@ -417,6 +417,73 @@ def _decode_b64(name: str, data: str) -> bytes:
         raise ValueError(f"Allegato '{name}': base64 non valido ({e})") from e
 
 
+# ---------------------------------------------------------------- note delle attività
+class NoteEdit(BaseModel):
+    """Modifica di un pezzo di testo delle note. find vuoto = aggiunge in fondo."""
+    find: str = Field(default="", description="Testo esatto da cercare, copiato da read_task (vuoto = aggiungi in fondo)")
+    replace: str = Field(default="", description="Testo che lo sostituisce; vuoto = cancella. Per barrare: <s>testo</s>")
+
+
+_TAG_SPLIT = re.compile(r"(<[^>]*>)")
+
+
+def _plain(raw: str) -> str:
+    """Testo visibile di un frammento HTML di testo (senza entità, spazi non separabili normali)."""
+    return html.unescape(raw).replace("\xa0", " ")
+
+
+def _frag(repl: str) -> str:
+    """Testo di sostituzione: se contiene tag HTML è inserito così, altrimenti è escapato."""
+    return repl if "<" in repl and ">" in repl else html.escape(repl, quote=False)
+
+
+def apply_note_edits(src: str, edits: list[NoteEdit]) -> str:
+    """Applica le modifiche all'HTML delle note, toccando solo i nodi di testo.
+    Ogni find deve comparire una sola volta nel testo visibile, altrimenti errore."""
+    for e in edits:
+        if not e.find:
+            frag = _frag(e.replace)
+            if not src.strip():
+                src = f"<html><body>{frag}</body></html>"
+            elif "</body>" in src:
+                i = src.rfind("</body>")
+                src = src[:i] + "<br>" + frag + src[i:]
+            else:
+                src = src + "<br>" + frag
+            continue
+        parts = _TAG_SPLIT.split(src)
+        needle = _plain(e.find)
+        hits = []
+        for i in range(0, len(parts), 2):          # indici pari = testo, dispari = tag
+            pl = _plain(parts[i])
+            start = 0
+            while needle and (j := pl.find(needle, start)) != -1:
+                hits.append((i, j))
+                start = j + len(needle)
+        if not hits:
+            raise ValueError(f"Testo '{e.find}' non trovato nelle note (il testo va copiato da read_task; "
+                             "se è spezzato da grassetti o collegamenti, cerca un pezzo più corto)")
+        if len(hits) > 1:
+            raise ValueError(f"Testo '{e.find}' presente {len(hits)} volte: aggiungi più parole per renderlo unico")
+        i, j = hits[0]
+        pl = _plain(parts[i])
+        parts[i] = (html.escape(pl[:j], quote=False) + _frag(e.replace)
+                    + html.escape(pl[j + len(needle):], quote=False))
+        src = "".join(parts)
+    return src
+
+
+def notes_as_html(t) -> str:
+    """Note correnti come HTML (testo semplice convertito)."""
+    b = getattr(t, "body", None)
+    if b is None:
+        return ""
+    if isinstance(b, HTMLBody):
+        return str(b)
+    return html.escape(str(b), quote=False).replace("\n", "<br>")
+
+
+
 # ---------------------------------------------------------------- allegati da URL
 # Il container scarica il file da Internet. Protezioni contro l'uso del container
 # per leggere la rete locale (SSRF): solo http/https, solo indirizzi IP pubblici
@@ -497,7 +564,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.6", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.7", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1278,19 +1345,34 @@ IMPORTANCE = {"low": "Low", "bassa": "Low", "normal": "Normal", "normale": "Norm
               "high": "High", "alta": "High"}
 
 
+@mcp.tool(annotations=RO)
+async def read_task(task_id: str) -> dict:
+    """Legge un'attività con le note in testo leggibile. Il testo da modificare va copiato da qui."""
+    def _do():
+        t = get_item(task_id)
+        if not isinstance(t, Task):
+            raise ValueError("L'elemento indicato non è un'attività")
+        return {**task_dict(t), "notes": body_text(t)}
+    return await run(_do)
+
+
 @write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                         idempotentHint=True, openWorldHint=False))
 async def update_task(task_id: str, subject: str | None = None, due_date: str | None = None,
                       importance: str | None = None, body: str | None = None,
-                      body_append: str | None = None) -> dict:
+                      note_edits: list[NoteEdit] | None = None) -> dict:
     """Modifica un'attività: cambia solo i campi indicati.
 
     task_id: il ref restituito da list_tasks. subject: nuovo titolo.
     due_date: scadenza ISO (es. 2026-12-10); stringa vuota "" per toglierla.
     importance: Low, Normal o High (anche bassa, normale, alta).
-    body: note, SOSTITUISCONO le precedenti; stringa vuota "" per cancellarle.
-    body_append: testo da AGGIUNGERE in fondo alle note esistenti, su una nuova riga,
-    senza toccare il resto. Per aggiungere una riga usa sempre questo, non body.
+    body: sostituisce TUTTE le note con questo testo; stringa vuota "" per cancellarle.
+    note_edits: modifiche a parti delle note, una per voce {find, replace}:
+      - sostituire: find = testo vecchio (copiato da read_task), replace = testo nuovo
+      - cancellare un pezzo: replace vuoto
+      - barrare: replace = <s>testo</s>
+      - aggiungere in fondo: find vuoto
+      Le altre parti delle note restano uguali.
     """
     def _do():
         t = get_item(task_id)
@@ -1311,19 +1393,18 @@ async def update_task(task_id: str, subject: str | None = None, due_date: str | 
                 raise ValueError("importance non valida: usa Low, Normal o High")
             t.importance = imp
             fields.append("importance")
-        if body is not None and body_append is not None:
-            raise ValueError("Usa body oppure body_append, non tutti e due")
+        if body is not None and note_edits:
+            raise ValueError("Usa body oppure note_edits, non tutti e due")
         if body is not None:
-            t.body = body if body.strip() else None
+            t.body = make_body(body, False) if body.strip() else None
             fields.append("body")
-        if body_append is not None and body_append.strip():
-            current = body_text(t).strip()
-            t.body = (current + "\n" + body_append.strip()) if current else body_append.strip()
+        if note_edits:
+            t.body = HTMLBody(apply_note_edits(notes_as_html(t), note_edits))
             fields.append("body")
         if not fields:
             raise ValueError("Nessun campo da modificare")
         t.save(update_fields=fields)
-        return {"status": "modificata", "changed": fields, **task_dict(t)}
+        return {"status": "modificata", "changed": fields, **task_dict(t), "notes": body_text(t)}
     return await run(_do)
 
 
