@@ -497,7 +497,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.5", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.6", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1281,13 +1281,16 @@ IMPORTANCE = {"low": "Low", "bassa": "Low", "normal": "Normal", "normale": "Norm
 @write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
                                         idempotentHint=True, openWorldHint=False))
 async def update_task(task_id: str, subject: str | None = None, due_date: str | None = None,
-                      importance: str | None = None, body: str | None = None) -> dict:
+                      importance: str | None = None, body: str | None = None,
+                      body_append: str | None = None) -> dict:
     """Modifica un'attività: cambia solo i campi indicati.
 
     task_id: il ref restituito da list_tasks. subject: nuovo titolo.
     due_date: scadenza ISO (es. 2026-12-10); stringa vuota "" per toglierla.
     importance: Low, Normal o High (anche bassa, normale, alta).
-    body: note, sostituiscono le precedenti; stringa vuota "" per cancellarle.
+    body: note, SOSTITUISCONO le precedenti; stringa vuota "" per cancellarle.
+    body_append: testo da AGGIUNGERE in fondo alle note esistenti, su una nuova riga,
+    senza toccare il resto. Per aggiungere una riga usa sempre questo, non body.
     """
     def _do():
         t = get_item(task_id)
@@ -1308,8 +1311,14 @@ async def update_task(task_id: str, subject: str | None = None, due_date: str | 
                 raise ValueError("importance non valida: usa Low, Normal o High")
             t.importance = imp
             fields.append("importance")
+        if body is not None and body_append is not None:
+            raise ValueError("Usa body oppure body_append, non tutti e due")
         if body is not None:
             t.body = body if body.strip() else None
+            fields.append("body")
+        if body_append is not None and body_append.strip():
+            current = body_text(t).strip()
+            t.body = (current + "\n" + body_append.strip()) if current else body_append.strip()
             fields.append("body")
         if not fields:
             raise ValueError("Nessun campo da modificare")

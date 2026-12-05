@@ -47,7 +47,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 
 - `create_event` accetta invitati obbligatori (`attendees`) e facoltativi (`optional_attendees`).
 - `update_event` può aggiungere invitati (`add_attendees`, `add_optional_attendees`) o toglierli (`remove_attendees`). Se cambiano solo gli invitati, l'invito parte solo a chi è stato aggiunto o tolto.
-- `update_task` cambia solo i campi indicati: titolo, scadenza (`""` la toglie), importanza (Low/Normal/High) e note (`""` le cancella).
+- `update_task` cambia solo i campi indicati: titolo, scadenza (`""` la toglie), importanza (Low/Normal/High). Per le note: `body` le sostituisce (`""` le cancella), `body_append` aggiunge una riga in fondo senza toccare il resto. Non usare `body` per aggiungere una riga.
 - `delete_email`, `delete_event` e `delete_task` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
 - `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
@@ -116,7 +116,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.5 . && \
+sudo docker build -t grommunio-mcp:1.6 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -124,7 +124,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.5 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.6 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -138,7 +138,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.5`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.6`) deve essere quello appena costruito.
 
 Verifica:
 
