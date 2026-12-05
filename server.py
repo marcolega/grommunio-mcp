@@ -438,8 +438,10 @@ def _frag(repl: str) -> str:
 
 
 def apply_note_edits(src: str, edits: list[NoteEdit]) -> str:
-    """Applica le modifiche all'HTML delle note, toccando solo i nodi di testo.
-    Ogni find deve comparire una sola volta nel testo visibile, altrimenti errore."""
+    """Applica le modifiche all'HTML delle note. La ricerca lavora sul testo visibile
+    di tutta l'attività, quindi trova anche frasi spezzate da grassetti o collegamenti.
+    Il testo di sostituzione prende la formattazione del primo pezzo trovato.
+    Ogni find deve comparire una sola volta, altrimenti errore e nessuna modifica."""
     for e in edits:
         if not e.find:
             frag = _frag(e.replace)
@@ -452,24 +454,42 @@ def apply_note_edits(src: str, edits: list[NoteEdit]) -> str:
                 src = src + "<br>" + frag
             continue
         parts = _TAG_SPLIT.split(src)
+        text_idx = list(range(0, len(parts), 2))      # indici pari = testo, dispari = tag
+        plains = {i: _plain(parts[i]) for i in text_idx}
+        full = "".join(plains[i] for i in text_idx)
         needle = _plain(e.find)
-        hits = []
-        for i in range(0, len(parts), 2):          # indici pari = testo, dispari = tag
-            pl = _plain(parts[i])
-            start = 0
-            while needle and (j := pl.find(needle, start)) != -1:
-                hits.append((i, j))
-                start = j + len(needle)
+        hits, pos_ = [], 0
+        while needle and (j := full.find(needle, pos_)) != -1:
+            hits.append(j)
+            pos_ = j + len(needle)
         if not hits:
-            raise ValueError(f"Testo '{e.find}' non trovato nelle note (il testo va copiato da read_task; "
-                             "se è spezzato da grassetti o collegamenti, cerca un pezzo più corto)")
+            raise ValueError(f"Testo '{e.find}' non trovato nelle note (il testo va copiato da read_task)")
         if len(hits) > 1:
             raise ValueError(f"Testo '{e.find}' presente {len(hits)} volte: aggiungi più parole per renderlo unico")
-        i, j = hits[0]
-        pl = _plain(parts[i])
-        parts[i] = (html.escape(pl[:j], quote=False) + _frag(e.replace)
-                    + html.escape(pl[j + len(needle):], quote=False))
+        s0 = hits[0]
+        s1 = s0 + len(needle) - 1                      # ultimo carattere del testo trovato
+        first = last = None
+        off = 0
+        for i in text_idx:
+            L = len(plains[i])
+            if first is None and s0 < off + L:
+                first = (i, s0 - off)
+            if last is None and s1 < off + L:
+                last = (i, s1 - off)
+            off += L
+        fi, fo = first
+        li, lo = last
+        if fi == li:
+            parts[fi] = (html.escape(plains[fi][:fo], quote=False) + _frag(e.replace)
+                         + html.escape(plains[fi][lo + 1:], quote=False))
+        else:
+            parts[fi] = html.escape(plains[fi][:fo], quote=False) + _frag(e.replace)
+            for i in text_idx:
+                if fi < i < li:
+                    parts[i] = ""
+            parts[li] = html.escape(plains[li][lo + 1:], quote=False)
         src = "".join(parts)
+        src = re.sub(r"<(b|i|u|s|strong|em|span)(\s[^>]*)?></\1>", "", src)   # tag vuoti lasciati dalla modifica
     return src
 
 
@@ -564,7 +584,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.7", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.8", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
