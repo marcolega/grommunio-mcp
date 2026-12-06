@@ -48,7 +48,15 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 - `create_event` accetta invitati obbligatori (`attendees`) e facoltativi (`optional_attendees`).
 - `update_event` può aggiungere invitati (`add_attendees`, `add_optional_attendees`) o toglierli (`remove_attendees`). Se cambiano solo gli invitati, l'invito parte solo a chi è stato aggiunto o tolto.
 - `read_task` legge un'attività con le note in testo leggibile.
-- `update_task` cambia solo i campi indicati: titolo, scadenza (`""` la toglie), importanza (Low/Normal/High). Le note si cambiano con `note_edits`, una lista di `{find, replace}`: cambia solo il pezzo trovato, `replace` vuoto cancella, `<s>testo</s>` barra, `find` vuoto aggiunge in fondo. `find` deve comparire una sola volta, altrimenti lo strumento non modifica nulla. Può attraversare grassetti e collegamenti. `body` sostituisce tutte le note.
+- `update_task` cambia solo i campi indicati: titolo, scadenza (`""` la toglie), importanza (Low/Normal/High). Le note si cambiano con `note_edits`, una lista di `{find, replace}`: cambia solo il pezzo trovato, `replace` vuoto cancella, `<s>testo</s>` barra, `find` vuoto aggiunge in fondo. `find` deve comparire una sola volta, altrimenti lo strumento non modifica nulla. Può attraversare grassetti e collegamenti. `body` sostituisce tutte le note. 
+- **Note delle attività, formati.** Le note possono esistere in due rappresentazioni: testo semplice (`PR_BODY`, quella che leggono i telefoni con la sincronizzazione mobile) e HTML (`PR_HTML`). Il connettore le legge e le scrive direttamente tutte e due, perché via EWS il campo `body` ne mostra una sola e scriverla lascia l'altra com'era (il telefono vedrebbe note vecchie). Regole:
+  - il **testo semplice c'è sempre**, anche quando l'attività è nata con HTML o ha solo HTML;
+  - l'**HTML non viene introdotto** se non serve: un testo senza markup (anche in `create_task`) resta solo testo semplice;
+  - se il testo contiene markup che nel testo semplice si perderebbe (`<b>`, `<a href>`, tabelle, elenchi, titoli...) si salvano **tutte e due**: l'HTML e la sua versione leggibile (collegamenti come `testo (indirizzo)`, celle separate da tabulazione, elenchi con `- `);
+  - se l'attività ha già tutte e due, le modifiche con `note_edits` vanno a tutte e due; gli a capo del testo semplice (`\r\n` o `\n`) restano quelli originali;
+  - nel testo semplice `<s>testo</s>` diventa testo barrato con il carattere Unicode di barratura;
+  - se il server rifiutasse la scrittura delle proprietà MAPI, il connettore ripiega sul campo EWS `body` in solo testo semplice e lo segnala nel campo `avviso` della risposta.
+- `create_task` accetta `body` con o senza HTML e applica le stesse regole.
 - `delete_email`, `delete_event` e `delete_task` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
 - `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
@@ -117,7 +125,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.8 . && \
+sudo docker build -t grommunio-mcp:1.9 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -125,7 +133,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.8 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.9 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -139,7 +147,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.8`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.9`) deve essere quello appena costruito.
 
 Verifica:
 

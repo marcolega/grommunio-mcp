@@ -42,6 +42,7 @@ from exchangelib import (
     EWSDateTime,
     EWSTimeZone,
     FileAttachment,
+    Body,
     HTMLBody,
     Mailbox,
     Message,
@@ -168,6 +169,24 @@ class MapiSubmitTime(ExtendedProperty):        # PR_CLIENT_SUBMIT_TIME
 
 Message.register("mapi_delivery_time", MapiDeliveryTime)
 Message.register("mapi_submit_time", MapiSubmitTime)
+
+
+# Le note di un'attività possono esistere in due rappresentazioni: testo semplice
+# (PR_BODY, quella che leggono i telefoni via sincronizzazione mobile) e HTML (PR_HTML).
+# Via EWS "body" ne mostra una sola e scriverla lascia l'altra com'era (quindi il telefono
+# vede note vecchie): per le attività le leggiamo e scriviamo direttamente tutte e due.
+class MapiBodyText(ExtendedProperty):          # PR_BODY
+    property_tag = 0x1000
+    property_type = "String"
+
+
+class MapiBodyHtml(ExtendedProperty):          # PR_HTML
+    property_tag = 0x1013
+    property_type = "Binary"
+
+
+Task.register("mapi_body_text", MapiBodyText)
+Task.register("mapi_body_html", MapiBodyHtml)
 
 # ---------------------------------------------------------------- account EWS
 
@@ -385,7 +404,8 @@ def get_item(item_id: str):
                              "ref invece di ricopiare l'id") from e
         # ripiego: senza le proprietà MAPI delle date
         log.warning("Lettura con proprietà MAPI fallita (%s), riprovo senza", e)
-        fields = [f.name for f in Message.FIELDS if not f.name.startswith("mapi_")]
+        fields = sorted({f.name for model in (Message, Task, Contact, CalendarItem)
+                         for f in model.FIELDS if not f.name.startswith("mapi_")})
         items = list(account().fetch(ids=[ItemId(id=item_id)], only_fields=fields))
     if not items or isinstance(items[0], Exception):
         raise ValueError(f"Elemento non trovato: {items[0] if items else item_id}")
@@ -503,6 +523,129 @@ def notes_as_html(t) -> str:
     return html.escape(str(b), quote=False).replace("\n", "<br>")
 
 
+# Tag che richiedono davvero l'HTML (grassetto, collegamenti, tabelle, elenchi...).
+# <s> (barrato) non conta: nel testo semplice si rende con il carattere Unicode di barratura.
+_HTML_TAGS = re.compile(
+    r"<\s*(b|i|u|a|strong|em|span|p|div|br|table|tr|td|th|ul|ol|li|h[1-6]|img|font|blockquote|pre|code|html|body)\b",
+    re.I)
+
+
+def has_html(text: str | None) -> bool:
+    """True se il testo contiene markup HTML che nel testo semplice andrebbe perso."""
+    return bool(text) and bool(_HTML_TAGS.search(text))
+
+
+def _strike_text(text: str) -> str:
+    return "".join(ch + "\u0336" if not ch.isspace() else ch for ch in text)
+
+
+def _strike(m) -> str:
+    return _strike_text(m.group(1))
+
+
+def html_to_plain(h: str) -> str:
+    """HTML -> testo semplice leggibile: a capo per paragrafi, righe e righe di tabella, tabulazione
+    tra le celle, "- " per gli elenchi, collegamenti come "testo (indirizzo)", barrato con U+0336."""
+    h = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", "", h)
+    h = re.sub(r"[ \t\r\n]+", " ", h)
+
+    def link(m):
+        href = html.unescape(m.group(1)).strip()
+        label = html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        if not label or label == href or href.lower() == "mailto:" + label.lower():
+            return label or href
+        return f"{label} ({href})"
+    h = re.sub(r"(?is)<a\b[^>]*?href\s*=\s*[\"']([^\"']*)[\"'][^>]*>(.*?)</a>", link, h)
+    h = re.sub(r"(?is)<(s|strike|del)\b[^>]*>(.*?)</\1>", lambda m: _strike_text(re.sub(r"<[^>]+>", "", m.group(2))), h)
+    h = re.sub(r"(?i)<br\s*/?>", "\n", h)
+    h = re.sub(r"(?i)</(p|div|h[1-6]|tr|ul|ol|table|blockquote|pre)\s*>", "\n", h)
+    h = re.sub(r"(?i)</t[dh]\s*>", "\t", h)
+    h = re.sub(r"(?i)<li\b[^>]*>", "- ", h)
+    h = re.sub(r"(?i)</li\s*>", "\n", h)
+    h = re.sub(r"<[^>]+>", "", h)
+    h = html.unescape(h).replace("\xa0", " ")
+    h = INVISIBLE.sub("", h)
+    h = "\n".join(line.strip(" \t") for line in h.split("\n"))
+    h = re.sub(r"\n{3,}", "\n\n", h)
+    return h.strip()
+
+
+def plain_fragment(text: str) -> str:
+    """Testo (con o senza HTML) per le note in testo semplice. Senza HTML resta com'è,
+    salvo <s>testo</s> che diventa testo barrato."""
+    if has_html(text):
+        return html_to_plain(text)
+    return re.sub(r"<s>(.*?)</s>", _strike, text, flags=re.S | re.I)
+
+
+def html_document(text: str) -> str:
+    """Frammento HTML -> documento HTML completo (se non lo è già)."""
+    if re.search(r"<\s*html\b", text, re.I):
+        return text
+    return f"<html><body><div style=\"font-family:Calibri,Arial,sans-serif\">{text}</div></body></html>"
+
+
+def apply_plain_edits(src: str, edits: list[NoteEdit]) -> str:
+    """Come apply_note_edits ma su note in testo semplice: il testo resta testo semplice,
+    gli a capo restano quelli originali (\\r\\n oppure \\n). Ogni find deve comparire una sola volta."""
+    nl = "\r\n" if "\r\n" in src else "\n"
+    text = src.replace("\r\n", "\n")
+    for e in edits:
+        repl = plain_fragment(e.replace).replace("\r\n", "\n")
+        if not e.find:
+            if not text.strip():
+                text = repl
+            else:
+                sep = "\n\n" if "\n\n" in text else "\n"
+                text = text.rstrip("\n") + sep + repl
+            continue
+        needle = e.find.replace("\r\n", "\n")
+        n = text.count(needle)
+        if n == 0:
+            raise ValueError(f"Testo '{e.find}' non trovato nelle note (il testo va copiato da read_task)")
+        if n > 1:
+            raise ValueError(f"Testo '{e.find}' presente {n} volte: aggiungi più parole per renderlo unico")
+        text = text.replace(needle, repl, 1)
+    return text.replace("\n", nl)
+
+
+def _decode_html(raw: bytes) -> tuple[str, str]:
+    """HTML di PR_HTML (byte) -> (testo, codifica usata)."""
+    for enc in ("utf-8", "cp1252"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace"), "utf-8"
+
+
+def _encode_html(text: str, enc: str) -> bytes:
+    """HTML -> byte per PR_HTML, con la codifica che aveva; UTF-8 se il testo non ci sta."""
+    try:
+        return text.encode(enc)
+    except UnicodeEncodeError:
+        return text.encode("utf-8")
+
+
+def task_note_formats(t) -> dict:
+    """Rappresentazioni delle note di un'attività realmente presenti sul server:
+    {"plain": str | None, "html": str | None, "enc": codifica di PR_HTML, "via_mapi": bool}.
+    Se le proprietà MAPI non si leggono si ricava il formato dal campo EWS "body"."""
+    plain = getattr(t, "mapi_body_text", None) or None
+    raw = getattr(t, "mapi_body_html", None) or None
+    htm, enc = (None, "utf-8")
+    if raw:
+        htm, enc = _decode_html(raw if isinstance(raw, bytes) else str(raw).encode("utf-8"))
+    if plain is not None or htm is not None:
+        return {"plain": plain, "html": htm, "enc": enc, "via_mapi": True}
+    b = getattr(t, "body", None)
+    if b is None or not str(b).strip():
+        return {"plain": None, "html": None, "enc": "utf-8", "via_mapi": False}
+    if isinstance(b, HTMLBody):
+        return {"plain": None, "html": str(b), "enc": "utf-8", "via_mapi": False}
+    return {"plain": str(b), "html": None, "enc": "utf-8", "via_mapi": False}
+
+
 
 # ---------------------------------------------------------------- allegati da URL
 # Il container scarica il file da Internet. Protezioni contro l'uso del container
@@ -584,7 +727,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.8", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.9", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1348,16 +1491,40 @@ async def list_tasks(include_completed: bool = False, limit: int = 50) -> list[d
 @write_tool(annotations=WRITE)
 async def create_task(subject: str, due_date: str | None = None, body: str | None = None,
                       importance: str = "Normal") -> dict:
-    """Crea un'attività. due_date ISO (es. 2026-12-10). importance: Low, Normal, High."""
+    """Crea un'attività. due_date ISO (es. 2026-12-10). importance: Low, Normal, High.
+
+    body: note. Il testo semplice c'è sempre (non tutti i client leggono l'HTML). Se il testo contiene
+    HTML (collegamenti <a href>, grassetto <b>, tabelle, elenchi...) si salvano anche l'HTML e,
+    come testo semplice, la sua versione leggibile; senza HTML si salva solo il testo semplice."""
     def _do():
         imp = IMPORTANCE.get((importance or "Normal").strip().lower())
         if not imp:
             raise ValueError("importance non valida: usa Low, Normal o High")
+        plain = html_text = None
+        if body and body.strip():
+            if has_html(body):
+                html_text, plain = html_document(body), html_to_plain(body)
+            else:
+                plain = plain_fragment(body)
         t = Task(account=account(), folder=account().tasks, subject=subject,
                  due_date=parse_date(due_date) if due_date else None,
-                 body=body or None, importance=imp)
-        t.save()
-        return {"status": "creata", **task_dict(t)}
+                 body=Body(plain) if plain else None, importance=imp)
+        warning = None
+        if html_text is not None:
+            t.mapi_body_html = _encode_html(html_text, "utf-8")
+            try:
+                t.save()
+            except Exception as e:  # noqa: BLE001
+                log.warning("Scrittura MAPI dell'HTML fallita (%s): creo l'attività solo con testo semplice", e)
+                t.mapi_body_html = None
+                t.save()
+                warning = "creata solo con testo semplice (il server ha rifiutato l'HTML)"
+        else:
+            t.save()
+        out = {"status": "creata", **task_dict(t)}
+        if warning:
+            out["avviso"] = warning
+        return out
     return await run(_do)
 
 
@@ -1415,16 +1582,79 @@ async def update_task(task_id: str, subject: str | None = None, due_date: str | 
             fields.append("importance")
         if body is not None and note_edits:
             raise ValueError("Usa body oppure note_edits, non tutti e due")
-        if body is not None:
-            t.body = make_body(body, False) if body.strip() else None
-            fields.append("body")
-        if note_edits:
-            t.body = HTMLBody(apply_note_edits(notes_as_html(t), note_edits))
-            fields.append("body")
+        body_change = None            # (formati prima, testo semplice nuovo, HTML nuovo)
+        if body is not None or note_edits:
+            fm = task_note_formats(t)
+            new_plain, new_html = fm["plain"], fm["html"]
+            if body is not None:
+                # sostituzione totale. Il testo semplice c'è sempre (i client non leggono tutti l'HTML).
+                # L'HTML si scrive se il nuovo testo lo richiede (collegamenti, grassetto, tabelle...)
+                # o se c'era già, perché le due versioni restino uguali.
+                if has_html(body):
+                    new_html = html_document(body)
+                    new_plain = html_to_plain(body)
+                else:
+                    new_plain = plain_fragment(body)
+                    if new_html is not None:
+                        new_html = str(make_body(body, False)) if body.strip() else ""
+            else:
+                wants_html = any(has_html(e.replace) for e in note_edits)
+                if wants_html and new_html is None:
+                    # prima modifica che richiede HTML: lo ricavo dal testo semplice esistente
+                    new_html = str(make_body(new_plain or "", False))
+                if new_html is not None:
+                    new_html = apply_note_edits(new_html, note_edits)
+                    # il testo semplice deve esistere e restare uguale all'HTML
+                    new_plain = html_to_plain(new_html) if (wants_html or new_plain is None) else \
+                        apply_plain_edits(new_plain, note_edits)
+                else:
+                    new_plain = apply_plain_edits(new_plain or "", note_edits)
+            body_change = (fm, new_plain, new_html)
+        warning = None
+        if body_change:
+            fm, new_plain, new_html = body_change
+            if fm["via_mapi"] or (fm["plain"] is None and fm["html"] is None):
+                # scrive direttamente le rappresentazioni presenti, ciascuna nel suo formato
+                try:
+                    if new_plain is not None:
+                        t.mapi_body_text = new_plain
+                        fields.append("mapi_body_text")
+                    if new_html is not None:
+                        t.mapi_body_html = _encode_html(new_html, fm["enc"])
+                        fields.append("mapi_body_html")
+                except Exception as e:  # noqa: BLE001
+                    raise ValueError(f"Scrittura note non riuscita: {e}") from e
+            else:
+                # proprietà MAPI non leggibili: via EWS si scrive un solo formato, il testo semplice
+                t.body = Body(new_plain)
+                fields.append("body")
+                if new_html is not None:
+                    warning = "HTML non scritto (proprietà MAPI non leggibili): le note sono solo testo semplice"
         if not fields:
             raise ValueError("Nessun campo da modificare")
-        t.save(update_fields=fields)
-        return {"status": "modificata", "changed": fields, **task_dict(t), "notes": body_text(t)}
+        try:
+            t.save(update_fields=fields)
+        except Exception as e:  # noqa: BLE001
+            if not any(f.startswith("mapi_body") for f in fields):
+                raise
+            # il server non accetta la scrittura diretta delle note: ripiego sul campo EWS "body",
+            # nel formato che le note hanno già (testo semplice se c'è, altrimenti HTML)
+            log.warning("Scrittura MAPI delle note fallita (%s), ripiego su body EWS", e)
+            _, new_plain, new_html = body_change
+            fields = [f for f in fields if not f.startswith("mapi_body")] + ["body"]
+            t.body = Body(new_plain)
+            t.save(update_fields=fields)
+            warning = "note scritte via EWS solo in testo semplice (scrittura MAPI rifiutata dal server)"
+        shown = sorted({("body" if f.startswith("mapi_body") else f) for f in fields})
+        if body_change:
+            _, new_plain, new_html = body_change
+            notes_now = new_plain if new_plain is not None else html_to_text(new_html or "")
+        else:
+            notes_now = body_text(t)
+        out = {"status": "modificata", "changed": shown, **task_dict(t), "notes": notes_now}
+        if warning:
+            out["avviso"] = warning
+        return out
     return await run(_do)
 
 
