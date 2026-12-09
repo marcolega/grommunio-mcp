@@ -54,7 +54,7 @@ from exchangelib.items import Contact, Task
 from exchangelib.properties import ItemId
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
@@ -727,7 +727,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.9", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.10", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1680,6 +1680,47 @@ async def delete_task(task_id: str) -> dict:
             raise ValueError("L'elemento indicato non è un'attività")
         t.move_to_trash()
         return {"status": "attività cancellata", "subject": t.subject}
+    return await run(_do)
+
+
+# tipi che il client riceve come immagine (gli altri come file incorporato)
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+MAX_GET_ATTACH_MB = float(os.environ.get("MAX_GET_ATTACH_MB", "20"))
+
+
+@mcp.tool(annotations=RO, structured_output=False)
+async def get_attachment(message_id: str, attachment_name: str) -> list:
+    """Restituisce l'allegato originale, così com'è, perché tu lo elabori (PDF, immagini,
+    Word, Excel, PowerPoint, archivi, qualunque formato). Le immagini arrivano come
+    immagine, gli altri file come risorsa incorporata (blob base64 con il tipo MIME).
+    Per i messaggi allegati usa read_email sul messaggio inoltrato o forward_email.
+
+    attachment_name: nome esatto come restituito da read_email.
+    """
+    def _do():
+        m = get_item(message_id)
+        atts = m.attachments or []
+        a = next((x for x in atts if x.name == attachment_name), None) or next(
+            (x for x in atts if (x.name or "").lower() == attachment_name.lower()), None)
+        if a is None:
+            names = ", ".join(x.name for x in atts) or "nessuno"
+            raise ValueError(f"Allegato '{attachment_name}' non trovato (presenti: {names})")
+        if not isinstance(a, FileAttachment):
+            raise ValueError(f"'{a.name}' è un messaggio allegato, non un file")
+        data = a.content or b""
+        if len(data) > MAX_GET_ATTACH_MB * 1024 * 1024:
+            raise ValueError(f"Allegato di {len(data) / 1048576:.1f} MB, oltre il limite di "
+                             f"{MAX_GET_ATTACH_MB:g} MB (MAX_GET_ATTACH_MB)")
+        ctype = (a.content_type or "").lower().split(";")[0].strip()
+        if not ctype or ctype == "application/octet-stream":
+            ctype = mimetypes.guess_type(a.name)[0] or "application/octet-stream"
+        b64 = base64.b64encode(data).decode("ascii")
+        info = TextContent(type="text", text=f"{a.name} ({ctype}, {len(data)} byte)")
+        if ctype in IMAGE_TYPES:
+            return [info, ImageContent(type="image", data=b64, mimeType=ctype)]
+        uri = "attachment:///" + urllib.parse.quote(a.name)
+        return [info, EmbeddedResource(type="resource", resource=BlobResourceContents(
+            uri=uri, mimeType=ctype, blob=b64))]
     return await run(_do)
 
 
