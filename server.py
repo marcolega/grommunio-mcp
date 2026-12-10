@@ -13,6 +13,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -57,7 +58,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 
 # ---------------------------------------------------------------- configurazione
 
@@ -80,6 +81,12 @@ MAX_BODY_CHARS = int(os.environ.get("MAX_BODY_CHARS", "20000"))
 MAX_ATTACH_MB = float(os.environ.get("MAX_ATTACH_MB", "20"))
 # allegati scaricati da Internet dal container (attach_url); false per disattivarli
 ATTACH_URL_ENABLED = os.environ.get("ATTACH_URL_ENABLED", "true").lower() == "true"
+# caricamento diretto di file (POST /<segreto>/upload); false per disattivarlo
+UPLOAD_ENABLED = os.environ.get("UPLOAD_ENABLED", "true").lower() == "true"
+# minuti per cui un file caricato resta disponibile
+UPLOAD_TTL_MIN = int(os.environ.get("UPLOAD_TTL_MIN", "60"))
+# spazio massimo complessivo dei file caricati in memoria (MB)
+UPLOAD_TOTAL_MB = float(os.environ.get("UPLOAD_TOTAL_MB", "60"))
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -727,7 +734,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.10", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.11", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -765,9 +772,108 @@ def download_url(url: str, budget: int) -> FileAttachment:
     raise ValueError(f"Troppi redirect (oltre {URL_MAX_REDIRECTS})")
 
 
+
+# ---------------------------------------------------------------- file caricati
+# Il client carica il file con una normale richiesta HTTP (POST /<segreto>/upload)
+# e riceve un codice; negli strumenti passa solo il codice (attach_upload), così il
+# contenuto non deve passare dentro la chiamata MCP. I file restano in memoria
+# (il container è read_only) per UPLOAD_TTL_MIN minuti, legati alla casella del segreto.
+
+class _Upload:
+    __slots__ = ("mailbox", "name", "content_type", "data", "expires")
+
+    def __init__(self, mailbox, name, content_type, data, expires):
+        self.mailbox, self.name, self.content_type = mailbox, name, content_type
+        self.data, self.expires = data, expires
+
+
+_uploads: dict[str, _Upload] = {}
+_uploads_lock = threading.Lock()
+
+
+def _purge_uploads() -> None:
+    now = time.monotonic()
+    for k in [k for k, u in _uploads.items() if u.expires < now]:
+        del _uploads[k]
+
+
+def store_upload(mb: str, name: str, ctype: str, data: bytes) -> tuple[str, float]:
+    limit = int(UPLOAD_TOTAL_MB * 1024 * 1024)
+    with _uploads_lock:
+        _purge_uploads()
+        used = sum(len(u.data) for u in _uploads.values())
+        if used + len(data) > limit:
+            raise ValueError(f"Spazio per i file caricati esaurito ({UPLOAD_TOTAL_MB:g} MB): "
+                             f"riprova tra qualche minuto")
+        uid = "up_" + secrets.token_urlsafe(12)
+        _uploads[uid] = _Upload(mb, name, ctype, data, time.monotonic() + UPLOAD_TTL_MIN * 60)
+    return uid, UPLOAD_TTL_MIN * 60
+
+
+def take_upload(uid: str) -> FileAttachment:
+    """Allegato da un codice di caricamento della casella corrente. Il file resta
+    disponibile fino alla scadenza, così un nuovo tentativo può riusarlo."""
+    u_id = (uid or "").strip()
+    with _uploads_lock:
+        _purge_uploads()
+        u = _uploads.get(u_id)
+    if u is None or u.mailbox != mailbox():
+        raise ValueError(f"File caricato '{u_id}' non trovato o scaduto "
+                         f"(restano {UPLOAD_TTL_MIN} minuti): ricaricalo con POST /<segreto>/upload")
+    return FileAttachment(name=u.name, content=u.data, content_type=u.content_type)
+
+
+async def handle_upload(scope, receive, send, mb: str, level: str, label: str) -> None:
+    """POST /<segreto>/upload?name=<file>  corpo = byte del file (non multipart).
+    Risposta JSON: upload_id, name, size, sha256, expires_in (secondi)."""
+    async def reply(status: int, body: dict) -> None:
+        await JSONResponse(body, status_code=status)(scope, receive, send)
+
+    if not UPLOAD_ENABLED:
+        return await reply(404, {"error": "caricamento disattivato (UPLOAD_ENABLED=false)"})
+    if scope.get("method") != "POST":
+        return await reply(405, {"error": "usa POST con i byte del file nel corpo"})
+    if level == "read":
+        log.warning("client %s (read): upload rifiutato", label)
+        return await reply(403, {"error": "caricamento non consentito con accesso 'read'"})
+    qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+    raw_name = (qs.get("name") or [""])[0]
+    name = os.path.basename(raw_name.replace("\\", "/")).strip()[:150]
+    if not name:
+        return await reply(400, {"error": "manca il nome del file: ?name=documento.pdf"})
+    headers = dict(scope.get("headers") or [])
+    ctype = headers.get(b"content-type", b"").decode("latin-1").split(";")[0].strip().lower()
+    if not ctype or ctype in ("application/octet-stream", "application/x-www-form-urlencoded"):
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    limit = int(MAX_ATTACH_MB * 1024 * 1024)
+    chunks, size = [], 0
+    while True:
+        msg = await receive()
+        if msg["type"] == "http.disconnect":
+            return
+        body = msg.get("body", b"")
+        size += len(body)
+        if size > limit:
+            return await reply(413, {"error": f"file troppo grande: massimo {MAX_ATTACH_MB:g} MB"})
+        chunks.append(body)
+        if not msg.get("more_body"):
+            break
+    data = b"".join(chunks)
+    if not data:
+        return await reply(400, {"error": "corpo vuoto: manda i byte del file (curl --data-binary @file)"})
+    try:
+        uid, ttl = store_upload(mb, name, ctype, data)
+    except ValueError as e:
+        return await reply(507, {"error": str(e)})
+    log.info("client %s: file caricato %s (%d byte)", label, name, len(data))
+    return await reply(200, {"upload_id": uid, "name": name, "size": len(data),
+                             "content_type": ctype, "sha256": hashlib.sha256(data).hexdigest(),
+                             "expires_in": ttl})
+
 def build_attachments(attachments: list[NewAttachment] | None,
                       attach_from: list[ExistingAttachment] | None,
-                      attach_url: list[str] | None = None) -> list[FileAttachment]:
+                      attach_url: list[str] | None = None,
+                      attach_upload: list[str] | None = None) -> list[FileAttachment]:
     """Prepara gli allegati e controlla il limite complessivo MAX_ATTACH_MB."""
     out: list[FileAttachment] = []
     for a in attachments or []:
@@ -789,6 +895,8 @@ def build_attachments(attachments: list[NewAttachment] | None,
             raise ValueError(f"'{e.attachment_name}' è un messaggio allegato: per rimandarlo usa forward_email")
         out.append(FileAttachment(name=found.name, content=found.content or b"",
                                   content_type=found.content_type or "application/octet-stream"))
+    for uid in attach_upload or []:
+        out.append(take_upload(uid))
     limit = int(MAX_ATTACH_MB * 1024 * 1024)
     if attach_url and not ATTACH_URL_ENABLED:
         raise ValueError("Allegati da URL disattivati (ATTACH_URL_ENABLED=false)")
@@ -1122,6 +1230,7 @@ async def send_email(
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
     attach_url: list[str] | None = None,
+    attach_upload: list[str] | None = None,
 ) -> dict:
     """Invia subito un nuovo messaggio (copia in Posta inviata).
 
@@ -1131,10 +1240,12 @@ async def send_email(
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
     attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
     (usalo per mandare file trovati sul web, senza passarne il contenuto).
+    attach_upload: codici upload_id di file caricati prima con POST /<segreto>/upload
+    (usalo per i file che hai sul tuo computer di lavoro: niente base64 nella chiamata).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from, attach_url)
+        atts = build_attachments(attachments, attach_from, attach_url, attach_upload)
         folder = account().drafts if atts else account().sent
         m = Message(account=account(), folder=folder, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
@@ -1164,16 +1275,19 @@ async def create_draft(
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
     attach_url: list[str] | None = None,
+    attach_upload: list[str] | None = None,
 ) -> dict:
     """Crea una bozza in Bozze senza inviarla (l'utente la rivede e la invia da Outlook).
     attachments: file nuovi [{name, content_base64, content_type?}].
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
     attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
     (usalo per mandare file trovati sul web, senza passarne il contenuto).
+    attach_upload: codici upload_id di file caricati prima con POST /<segreto>/upload
+    (usalo per i file che hai sul tuo computer di lavoro: niente base64 nella chiamata).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from, attach_url)
+        atts = build_attachments(attachments, attach_from, attach_url, attach_upload)
         m = Message(account=account(), folder=account().drafts, subject=subject,
                     body=make_body(body, is_html), to_recipients=addr_list(to),
                     cc_recipients=addr_list(cc), bcc_recipients=addr_list(bcc))
@@ -1197,6 +1311,7 @@ async def reply_email(
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
     attach_url: list[str] | None = None,
+    attach_upload: list[str] | None = None,
 ) -> dict:
     """Risponde a un messaggio citando l'originale. Con draft_only=True salva solo la bozza.
 
@@ -1205,10 +1320,12 @@ async def reply_email(
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
     attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
     (usalo per mandare file trovati sul web, senza passarne il contenuto).
+    attach_upload: codici upload_id di file caricati prima con POST /<segreto>/upload
+    (usalo per i file che hai sul tuo computer di lavoro: niente base64 nella chiamata).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).
     """
     def _do():
-        atts = build_attachments(attachments, attach_from, attach_url)
+        atts = build_attachments(attachments, attach_from, attach_url, attach_upload)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(re|r)\s*:", subj, re.I):
@@ -1241,6 +1358,7 @@ async def forward_email(
     attachments: list[NewAttachment] | None = None,
     attach_from: list[ExistingAttachment] | None = None,
     attach_url: list[str] | None = None,
+    attach_upload: list[str] | None = None,
 ) -> dict:
     """Inoltra un messaggio (con i suoi allegati) ai destinatari indicati. Chiedi conferma prima.
 
@@ -1248,10 +1366,12 @@ async def forward_email(
     attach_from: allegati di messaggi già in casella [{message_id, attachment_name}].
     attach_url: indirizzi http/https di file su Internet: li scarica il server e li allega
     (usalo per mandare file trovati sul web, senza passarne il contenuto).
+    attach_upload: codici upload_id di file caricati prima con POST /<segreto>/upload
+    (usalo per i file che hai sul tuo computer di lavoro: niente base64 nella chiamata).
     Limite complessivo: MAX_ATTACH_MB (predefinito 20 MB).  Si aggiungono a quelli dell'originale.
     """
     def _do():
-        atts = build_attachments(attachments, attach_from, attach_url)
+        atts = build_attachments(attachments, attach_from, attach_url, attach_upload)
         m = get_item(message_id)
         subj = m.subject or ""
         if not re.match(r"^(fw|fwd|i)\s*:", subj, re.I):
@@ -1761,8 +1881,9 @@ async def search_contacts(query: str, limit: int = 20) -> list[dict]:
 # ---------------------------------------------------------------- avvio
 
 class SecretRouter:
-    """Middleware ASGI: accetta solo /<segreto>/mcp, sceglie la casella in base al
-    segreto e passa la richiesta a FastMCP come /mcp. Tutto il resto: 404."""
+    """Middleware ASGI: accetta solo /<segreto>/mcp (e /<segreto>/upload per caricare
+    file), sceglie la casella in base al segreto e passa la richiesta a FastMCP come /mcp.
+    Tutto il resto: 404."""
 
     def __init__(self, app):
         self.app = app
@@ -1774,8 +1895,10 @@ class SecretRouter:
         if path == "/health":
             return await self.app(scope, receive, send)
         parts = path.strip("/").split("/")
-        if (len(parts) == 1 or (len(parts) == 2 and parts[1] == "mcp")) and parts[0] in MAILBOXES:
-            scope = dict(scope, path="/mcp", raw_path=b"/mcp")
+        if (len(parts) == 1 or (len(parts) == 2 and parts[1] in ("mcp", "upload"))) and parts[0] in MAILBOXES:
+            is_upload = len(parts) == 2 and parts[1] == "upload"
+            if not is_upload:
+                scope = dict(scope, path="/mcp", raw_path=b"/mcp")
             sec = parts[0]
             level = ACCESS.get(sec, "full")
             hdr = dict(scope.get("headers") or []).get(b"x-mcp-access", b"")
@@ -1784,6 +1907,9 @@ class SecretRouter:
                 log.warning("client %s: dichiarato %r ma il segreto e' %r, rifiutato",
                             LABEL.get(sec, "mcp_mailboxes"), claimed, level)
                 return await PlainTextResponse("Forbidden", status_code=403)(scope, receive, send)
+            if is_upload:
+                return await handle_upload(scope, receive, send, MAILBOXES[sec], level,
+                                           LABEL.get(sec, "mcp_mailboxes"))
             token = CURRENT.set(MAILBOXES[sec])
             atoken = CURRENT_ACCESS.set(level)
             ltoken = CURRENT_LABEL.set(LABEL.get(sec, "mcp_mailboxes"))

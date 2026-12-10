@@ -60,7 +60,41 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 - `delete_email`, `delete_event` e `delete_task` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
 - `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
+- `attach_upload`: lista di codici `upload_id` di file caricati prima con `POST /<segreto>/upload` (vedi sotto). È il modo per allegare file che l'assistente ha sul suo computer di lavoro senza ricopiarli in base64 dentro la chiamata MCP.
 - `attach_url`: lista di indirizzi `http`/`https`. È il container a scaricare i file da Internet e ad allegarli, così l'assistente può mandare per email un file trovato sul web senza passarne il contenuto. Vale lo stesso limite `MAX_ATTACH_MB`. Si disattiva con `ATTACH_URL_ENABLED=false`.
+
+## Caricamento di file (`/upload`)
+
+Un assistente che ha un file sul suo computer di lavoro (per esempio un allegato ricevuto in chat) lo carica con una normale richiesta HTTP e poi negli strumenti passa solo il codice. Così i byte non passano dentro la chiamata MCP, dove andrebbero ricopiati in base64 (lento e soggetto a errori).
+
+```bash
+curl -sS --data-binary @documento.pdf "https://mcp.example.com/<segreto>/upload?name=documento.pdf"
+```
+
+| Elemento | Significato |
+|---|---|
+| `<segreto>` | lo stesso segreto dell'URL del connettore: decide casella e livello |
+| `?name=` | nome con cui il file comparirà come allegato |
+| corpo | i byte del file così come sono (`--data-binary`), non multipart |
+| `Content-Type` | facoltativo: se manca o è generico si ricava dall'estensione |
+
+Risposta:
+
+```json
+{"upload_id": "up_…", "name": "documento.pdf", "size": 96922, "content_type": "application/pdf",
+ "sha256": "…", "expires_in": 3600}
+```
+
+`sha256` è l'impronta del file ricevuto: confrontandola con quella del file originale si verifica che sia arrivato intatto. Poi, per esempio, `send_email(..., attach_upload=["up_…"])`.
+
+Regole:
+- stessi controlli del resto del connettore: segreto nell'URL, intestazione `X-MCP-Access` che deve coincidere con il livello, filtro IP di nginx (nessuna modifica a `mcp.conf`);
+- vietato ai client `read`;
+- un codice vale solo per la casella del segreto con cui è stato caricato;
+- i file restano **in memoria** (il container è `read_only`) per `UPLOAD_TTL_MIN` minuti (predefinito 60), poi spariscono; un riavvio del container li cancella;
+- massimo `MAX_ATTACH_MB` per file e `UPLOAD_TOTAL_MB` (predefinito 60 MB) in tutto;
+- il nome del file finisce nel log del container, il contenuto no;
+- si disattiva con `UPLOAD_ENABLED=false`.
 
 ## Sicurezza: livelli per client
 
@@ -87,7 +121,7 @@ Altre protezioni:
 - il segreto non finisce nei log, né di nginx (`access_log off`) né del container (`access_log=False`);
 - un client `write` vede comunque gli strumenti di cancellazione nell'elenco, ma se li usa riceve un rifiuto, e nel log compare `client <x> (write): delete_email rifiutato`.
 
-L'indirizzo del connettore può essere sia `https://mcp.example.com/<segreto>` sia `https://mcp.example.com/<segreto>/mcp`.
+L'indirizzo del connettore può essere sia `https://mcp.example.com/<segreto>` sia `https://mcp.example.com/<segreto>/mcp`. Con lo stesso segreto, `https://mcp.example.com/<segreto>/upload` serve per caricare file.
 
 ---
 
@@ -125,7 +159,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.10 . && \
+sudo docker build -t grommunio-mcp:1.11 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -133,7 +167,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.10 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.11 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -147,7 +181,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.10`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.11`) deve essere quello appena costruito.
 
 Verifica:
 
