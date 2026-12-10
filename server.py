@@ -738,7 +738,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.11", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.12", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1413,6 +1413,34 @@ async def forward_email(
             f.send()
         return {"status": "inoltrato", "subject": subj, "to": to,
                 "attachments_added": [a.name for a in atts]}
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def send_draft(message_id: str) -> dict:
+    """Invia una bozza già salvata in Bozze, così com'è (testo, destinatari, allegati).
+    Dopo l'invio la bozza esce da Bozze e la copia va in Posta inviata.
+
+    message_id: ref (o id completo) della bozza, es. quello restituito da create_draft
+    o da search_emails(folder="drafts"). Chiedi sempre conferma all'utente prima di usarlo.
+    """
+    def _do():
+        m = get_item(message_id)
+        if not isinstance(m, Message):
+            raise ValueError("L'elemento non è un messaggio di posta")
+        drafts = account().drafts
+        pid = getattr(getattr(m, "parent_folder_id", None), "id", None)
+        if pid and drafts.id and pid != drafts.id:
+            raise ValueError("Il messaggio non è nella cartella Bozze: send_draft invia solo bozze")
+        if getattr(m, "is_draft", True) is False:
+            raise ValueError("Il messaggio non è una bozza (già inviato o ricevuto)")
+        if not (m.to_recipients or m.cc_recipients or m.bcc_recipients):
+            raise ValueError("La bozza non ha destinatari")
+        names = [a.name for a in (m.attachments or [])]
+        to = mailboxes(m.to_recipients)
+        m.send(save_copy=True, copy_to_folder=account().sent)
+        return {"status": "bozza inviata", "subject": m.subject, "to": to,
+                "cc": mailboxes(m.cc_recipients), "attachments": names}
     return await run(_do)
 
 

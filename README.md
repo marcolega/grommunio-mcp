@@ -40,7 +40,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 |---|---|
 | Generale | `whoami` (casella, account di servizio e livello del client), `upload_link` (link monouso per caricare un file da allegare) |
 | Posta, lettura | `list_folders`, `search_emails`, `read_email`, `read_attachment_text`, `get_attachment` |
-| Posta, scrittura | `send_email`, `create_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
+| Posta, scrittura | `send_email`, `create_draft`, `send_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
 | Calendario | `list_events`, `read_event`, `create_event`, `update_event`, `delete_event` |
 | Attività | `list_tasks`, `read_task`, `create_task`, `update_task`, `complete_task`, `delete_task` |
 | Contatti | `search_contacts` (contatti personali e rubrica del server) |
@@ -57,6 +57,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
   - nel testo semplice `<s>testo</s>` diventa testo barrato con il carattere Unicode di barratura;
   - se il server rifiutasse la scrittura delle proprietà MAPI, il connettore ripiega sul campo EWS `body` in solo testo semplice e lo segnala nel campo `avviso` della risposta.
 - `create_task` accetta `body` con o senza HTML e applica le stesse regole.
+- `send_draft` invia una bozza già in Bozze così com'è (destinatari, testo, allegati): la bozza esce da Bozze e la copia va in Posta inviata. Rifiuta messaggi che non sono bozze o senza destinatari. Una bozza vecchia che non serve più si toglie con `delete_email`.
 - `delete_email`, `delete_event` e `delete_task` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
 - `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
@@ -173,7 +174,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.11 . && \
+sudo docker build -t grommunio-mcp:1.12 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -181,7 +182,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.11 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.12 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -195,7 +196,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.11`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.12`) deve essere quello appena costruito.
 
 Verifica:
 
