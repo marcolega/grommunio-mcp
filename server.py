@@ -87,6 +87,10 @@ UPLOAD_ENABLED = os.environ.get("UPLOAD_ENABLED", "true").lower() == "true"
 UPLOAD_TTL_MIN = int(os.environ.get("UPLOAD_TTL_MIN", "60"))
 # spazio massimo complessivo dei file caricati in memoria (MB)
 UPLOAD_TOTAL_MB = float(os.environ.get("UPLOAD_TOTAL_MB", "60"))
+# indirizzo pubblico del connettore, per i link di caricamento monouso (upload_link)
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+# minuti di validità di un link di caricamento monouso
+UPLOAD_LINK_MIN = int(os.environ.get("UPLOAD_LINK_MIN", "10"))
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -823,7 +827,31 @@ def take_upload(uid: str) -> FileAttachment:
     return FileAttachment(name=u.name, content=u.data, content_type=u.content_type)
 
 
-async def handle_upload(scope, receive, send, mb: str, level: str, label: str) -> None:
+# link monouso: token -> (casella, livello, etichetta, nome, scadenza)
+_links: dict[str, tuple[str, str, str, str, float]] = {}
+
+
+def new_upload_link(mb: str, level: str, label: str, name: str) -> str:
+    with _uploads_lock:
+        now = time.monotonic()
+        for k in [k for k, v in _links.items() if v[4] < now]:
+            del _links[k]
+        token = secrets.token_urlsafe(24)
+        _links[token] = (mb, level, label, name, now + UPLOAD_LINK_MIN * 60)
+    return token
+
+
+def use_upload_link(token: str):
+    """Consuma il link (vale una sola volta); None se sconosciuto o scaduto."""
+    with _uploads_lock:
+        v = _links.pop(token, None)
+    if v is None or v[4] < time.monotonic():
+        return None
+    return v
+
+
+async def handle_upload(scope, receive, send, mb: str, level: str, label: str,
+                        default_name: str = "") -> None:
     """POST /<segreto>/upload?name=<file>  corpo = byte del file (non multipart).
     Risposta JSON: upload_id, name, size, sha256, expires_in (secondi)."""
     async def reply(status: int, body: dict) -> None:
@@ -837,7 +865,7 @@ async def handle_upload(scope, receive, send, mb: str, level: str, label: str) -
         log.warning("client %s (read): upload rifiutato", label)
         return await reply(403, {"error": "caricamento non consentito con accesso 'read'"})
     qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
-    raw_name = (qs.get("name") or [""])[0]
+    raw_name = (qs.get("name") or [default_name])[0]
     name = os.path.basename(raw_name.replace("\\", "/")).strip()[:150]
     if not name:
         return await reply(400, {"error": "manca il nome del file: ?name=documento.pdf"})
@@ -1421,6 +1449,29 @@ async def delete_email(message_id: str) -> dict:
     return await run(_do)
 
 
+@write_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def upload_link(name: str) -> dict:
+    """Crea un link monouso per caricare un file da allegare, senza passarne il contenuto
+    nella chiamata. Carica il file con il comando curl restituito (dal tuo computer di
+    lavoro), poi usa l'upload_id della risposta in attach_upload di send_email,
+    create_draft, reply_email o forward_email.
+
+    name: nome del file come comparirà nell'allegato, es. documento.pdf.
+    """
+    if not UPLOAD_ENABLED:
+        raise ValueError("Caricamento disattivato (UPLOAD_ENABLED=false)")
+    if not PUBLIC_URL:
+        raise ValueError("Manca PUBLIC_URL nel .env (es. https://mcp.example.com)")
+    clean = os.path.basename((name or "").replace("\\", "/")).strip()[:150]
+    if not clean:
+        raise ValueError("Indica il nome del file, es. documento.pdf")
+    token = new_upload_link(mailbox(), CURRENT_ACCESS.get(), CURRENT_LABEL.get(), clean)
+    url = f"{PUBLIC_URL}/u/{token}"
+    return {"url": url, "name": clean, "expires_in": UPLOAD_LINK_MIN * 60, "single_use": True,
+            "curl": f"curl -sS --data-binary @<percorso-del-file> '{url}'",
+            "max_mb": MAX_ATTACH_MB}
+
+
 # ----- calendario
 
 
@@ -1895,6 +1946,12 @@ class SecretRouter:
         if path == "/health":
             return await self.app(scope, receive, send)
         parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "u":
+            link = use_upload_link(parts[1]) if scope.get("method") == "POST" else None
+            if link is None:
+                return await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
+            mb, level, label, name, _ = link
+            return await handle_upload(scope, receive, send, mb, level, label, default_name=name)
         if (len(parts) == 1 or (len(parts) == 2 and parts[1] in ("mcp", "upload"))) and parts[0] in MAILBOXES:
             is_upload = len(parts) == 2 and parts[1] == "upload"
             if not is_upload:

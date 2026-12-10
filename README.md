@@ -38,7 +38,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 
 | Area | Strumenti |
 |---|---|
-| Generale | `whoami` (casella, account di servizio e livello del client) |
+| Generale | `whoami` (casella, account di servizio e livello del client), `upload_link` (link monouso per caricare un file da allegare) |
 | Posta, lettura | `list_folders`, `search_emails`, `read_email`, `read_attachment_text`, `get_attachment` |
 | Posta, scrittura | `send_email`, `create_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
 | Calendario | `list_events`, `read_event`, `create_event`, `update_event`, `delete_event` |
@@ -63,9 +63,23 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 - `attach_upload`: lista di codici `upload_id` di file caricati prima con `POST /<segreto>/upload` (vedi sotto). È il modo per allegare file che l'assistente ha sul suo computer di lavoro senza ricopiarli in base64 dentro la chiamata MCP.
 - `attach_url`: lista di indirizzi `http`/`https`. È il container a scaricare i file da Internet e ad allegarli, così l'assistente può mandare per email un file trovato sul web senza passarne il contenuto. Vale lo stesso limite `MAX_ATTACH_MB`. Si disattiva con `ATTACH_URL_ENABLED=false`.
 
-## Caricamento di file (`/upload`)
+## Caricamento di file (`upload_link` e `/upload`)
 
 Un assistente che ha un file sul suo computer di lavoro (per esempio un allegato ricevuto in chat) lo carica con una normale richiesta HTTP e poi negli strumenti passa solo il codice. Così i byte non passano dentro la chiamata MCP, dove andrebbero ricopiati in base64 (lento e soggetto a errori).
+
+**Modo normale, senza segreto: lo strumento `upload_link`.** L'assistente chiama `upload_link(name="documento.pdf")` e riceve un link `https://mcp.example.com/u/<token>`:
+- vale **una sola volta** e per `UPLOAD_LINK_MIN` minuti (predefinito 10);
+- è legato alla casella e al livello del client che l'ha chiesto;
+- il segreto del connettore non compare mai, quindi l'assistente non deve conoscerlo;
+- richiede `PUBLIC_URL` nel `.env` (es. `https://mcp.example.com`).
+
+```bash
+curl -sS --data-binary @documento.pdf "https://mcp.example.com/u/<token>"
+```
+
+La risposta è la stessa descritta sotto. Dal filtro di nginx passa come qualsiasi richiesta senza intestazione: quindi solo dagli IP consentiti.
+
+**Modo con il segreto** (per script propri):
 
 ```bash
 curl -sS --data-binary @documento.pdf "https://mcp.example.com/<segreto>/upload?name=documento.pdf"
