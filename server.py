@@ -742,7 +742,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.15", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.16", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1889,7 +1889,7 @@ MAX_GET_ATTACH_MB = float(os.environ.get("MAX_GET_ATTACH_MB", "20"))
 async def get_attachment(message_id: str, attachment_name: str,
                          inner_path: list[str] | None = None, pages: str | None = None,
                          as_images: bool = False, all_files: bool = False,
-                         text_only: bool = False,
+                         rows: str | None = None, text_only: bool = False,
                          password: str | None = None, raw: bool = False) -> list:
     """Legge un allegato e lo restituisce come testo e immagini.
     - PDF: testo pagina per pagina; le pagine scansionate (senza testo) arrivano come immagine.
@@ -1904,10 +1904,14 @@ async def get_attachment(message_id: str, attachment_name: str,
     pages: '1-3,7' sceglie pagine (PDF, Word, OpenDocument, TIFF, testo...), diapositive o
     fogli di calcolo (per numero). Per Word e .odt valgono le pagine salvate nel file; se il
     file non le contiene (testo, RTF, email...) le pagine sono pezzi di circa 3000 caratteri.
+    rows: righe dei fogli di calcolo, es. '1001-2000' o '1001-' (numeri di riga del foglio;
+    l'intestazione viene ripetuta). Excel arriva come righe con celle separate da tab.
     text_only=true: solo testo, niente immagini (meno pesante se bastano le parole).
     password: per PDF o archivi protetti. raw=true: il file originale (risorsa incorporata),
     solo per client che sanno leggerla.
-    Massimo 60.000 caratteri e 8 immagini per risposta: l'avviso dice come leggere il resto.
+    Massimo 60.000 caratteri e 8 immagini per risposta: la risposta si ferma sempre a una
+    pagina, diapositiva o riga completa e l'avviso finale dice esattamente pages (e rows)
+    da usare per continuare, senza rileggere niente.
 
     attachment_name: nome esatto come restituito da read_email.
     """
@@ -1924,7 +1928,7 @@ async def get_attachment(message_id: str, attachment_name: str,
         try:
             parts = documents.read_document(a.name, data, inner_path, pages=pages,
                                             as_images=as_images, all_files=all_files,
-                                            password=password,
+                                            password=password, rows=rows,
                                             max_images=0 if text_only else None)
         except documents.DocError as e:
             raise ValueError(str(e)) from None

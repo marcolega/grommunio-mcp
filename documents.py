@@ -88,6 +88,8 @@ class Opts:
     as_images: bool = False
     all_files: bool = False
     password: str | None = None
+    rows: str | None = None
+    text_only: bool = False
     budget: Budget = field(default_factory=Budget)
 
 
@@ -129,6 +131,38 @@ def parse_pages(spec: str | None, n: int) -> list[int]:
     if not out:
         raise DocError(f"Nessuna pagina valida in '{spec}' (il documento ne ha {n})")
     return sorted(out)
+
+
+def fmt_ranges(nums: list[int], n: int) -> str:
+    """[3,4,5,9] (1-based) -> '3-5,9'; se l'ultimo intervallo arriva a n -> '20-'."""
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        a, b = nums[i], nums[j]
+        out.append(f"{a}-" if b == n and j == len(nums) - 1 and a != b else
+                   str(a) if a == b else f"{a}-{b}")
+        i = j + 1
+    return ",".join(out)
+
+
+def parse_rows(spec: str | None) -> tuple[int, int | None]:
+    """'1001-2000' | '1001-' | '50' -> (inizio, fine o None)."""
+    if not spec or not spec.strip():
+        return 1, None
+    m = re.fullmatch(r"\s*(\d*)\s*(-?)\s*(\d*)\s*", spec)
+    if not m or not (m.group(1) or m.group(3)):
+        raise DocError(f"rows non valido: '{spec}' (es. rows='1001-2000' o rows='1001-')")
+    lo = int(m.group(1) or 1)
+    hi = int(m.group(3)) if m.group(3) else (None if m.group(2) else lo)
+    if hi is not None and hi < lo:
+        raise DocError(f"rows non valido: '{spec}'")
+    return max(lo, 1), hi
+
+
+def stop_note(what: str, resume: str) -> str:
+    return f"[... {what}: per continuare usa {resume}]"
 
 
 def decode_text(data: bytes) -> str:
@@ -235,16 +269,24 @@ def image_parts(name: str, data: bytes, o: Opts) -> list[Part]:
         if o.budget.image_ok():
             out.append(Part("image", data=data, mime=SAFE_IMAGE[img.format]))
         return [Part("text", text=info), *out]
+    if not multi:
+        if o.budget.image_ok():
+            b, mime = _encode(img)
+            out.append(Part("image", data=b, mime=mime))
+        return [Part("text", text=info), *out]
     # TIFF a più pagine (fax, scansioni): una immagine per pagina
-    sel = parse_pages(o.pages, frames) if multi else [0]
-    for i in sel:
+    sel = parse_pages(o.pages, frames)
+    info += f", {frames} pagine"
+    if o.text_only:
+        return [Part("text", text=info + " (solo immagini: per vederle richiama senza text_only)")]
+    for idx, i in enumerate(sel):
         if not o.budget.image_ok():
+            out.append(Part("text", text=stop_note(f"limite di {MAX_DOC_IMAGES} immagini per risposta",
+                                                  f"pages='{fmt_ranges([x + 1 for x in sel[idx:]], frames)}'")))
             break
         img.seek(i)
         b, mime = _encode(img.copy())
-        out.append(Part("image", data=b, mime=mime))
-    if multi:
-        info += f", {frames} pagine (mostrate: {len(out)})"
+        out += [Part("text", text=f"--- pagina {i + 1} ---"), Part("image", data=b, mime=mime)]
     return [Part("text", text=info), *out]
 
 
@@ -258,44 +300,58 @@ def pdf_parts(name: str, data: bytes, o: Opts) -> list[Part]:
         if "password" in str(e).lower():
             raise DocError("PDF protetto da password: indica password") from None
         raise DocError(f"PDF non leggibile ({e})") from None
+    body: list[Part] = []
+    scanned, no_image = [], []
     try:
         n = len(pdf)
         sel = parse_pages(o.pages, n)
-        if o.as_images and not o.pages:
-            sel = sel[: MAX_DOC_IMAGES]
-        texts, images, scanned = [], [], []
-        for i in sel:
+        for idx, i in enumerate(sel):
             page = pdf[i]
-            tp = page.get_textpage()
-            t = tp.get_text_range().replace("\r\n", "\n").replace("\r", "\n").strip()
-            tp.close()
-            sparse = len(re.sub(r"\s", "", t)) < 30
-            if t:
-                texts.append(f"--- pagina {i + 1} ---\n{t}")
-            if o.as_images or sparse:
+            try:
+                tp = page.get_textpage()
+                t = tp.get_text_range().replace("\r\n", "\n").replace("\r", "\n").strip()
+                tp.close()
+                sparse = len(re.sub(r"\s", "", t)) < 30
+                want_img = (o.as_images or sparse) and not o.text_only
+                chunk = ("\n" if idx else "") + f"--- pagina {i + 1} ---" + (f"\n{t}" if t else " (senza testo)")
+                rest = fmt_ranges([x + 1 for x in sel[idx:]], n)
+                if len(chunk) > o.budget.chars and idx > 0:
+                    body.append(Part("text", text=stop_note(
+                        f"limite di {MAX_DOC_CHARS} caratteri raggiunto", f"pages='{rest}'")))
+                    break
+                if want_img and o.budget.images <= 0:
+                    body.append(Part("text", text=stop_note(
+                        f"limite di {MAX_DOC_IMAGES} immagini per risposta raggiunto", f"pages='{rest}'")))
+                    break
+                if len(chunk) > o.budget.chars:      # prima pagina più lunga del limite (raro)
+                    after = fmt_ranges([x + 1 for x in sel[idx + 1:]], n)
+                    chunk = o.budget.take(chunk, f"; pagina {i + 1} incompleta"
+                                                 + (f", poi pages='{after}'" if after else ""))
+                else:
+                    o.budget.chars -= len(chunk)
+                body.append(Part("text", text=chunk))
                 if sparse:
                     scanned.append(i + 1)
-                if o.budget.image_ok():
-                    pil = page.render(scale=PDF_SCALE).to_pil()
-                    b, mime = _encode(pil)
-                    images.append((i + 1, Part("image", data=b, mime=mime)))
-            page.close()
+                if want_img:
+                    o.budget.images -= 1
+                    b, mime = _encode(page.render(scale=PDF_SCALE).to_pil())
+                    body.append(Part("image", data=b, mime=mime))
+                elif sparse:
+                    no_image.append(i + 1)
+            finally:
+                page.close()
     finally:
         pdf.close()
     head = f"{name}: PDF, {n} {'pagina' if n == 1 else 'pagine'}"
     if len(sel) != n:
-        head += f" (lette: {o.pages or ', '.join(str(i + 1) for i in sel)})"
+        head += f"; richieste: {o.pages}"
     if scanned:
-        shown = [str(p) for p, _ in images if p in scanned]
-        head += f"; pagine senza testo (scansioni): {', '.join(str(p) for p in scanned)}"
-        if shown:
-            head += f", mostrate come immagine: {', '.join(shown)}"
-    if images and o.as_images:
-        head += f"; immagini delle pagine {', '.join(str(p) for p, _ in images)}"
-    body = o.budget.take("\n\n".join(texts), "; per il resto usa pages, es. pages='10-20'")
-    out = [Part("text", text=head + ("\n\n" + body if body else ""))]
-    out += [p for _, p in images]
-    return out
+        head += f"; pagine senza testo (scansioni): {fmt_ranges(scanned, 0)}"
+        head += (" (per vederle richiama senza text_only)" if no_image
+                 else ", ognuna seguita dalla sua immagine")
+    elif o.as_images:
+        head += "; ogni pagina è seguita dalla sua immagine"
+    return [Part("text", text=head), *body]
 
 
 # ---------------------------------------------------------------- Office (OOXML)
@@ -384,55 +440,165 @@ def docx_text(data: bytes) -> str:
     return "\n".join(lines).strip()
 
 
-def xlsx_text(data: bytes, o: Opts) -> tuple[str, str]:
+@dataclass
+class Sheet:
+    name: str
+    last_row: int | None                  # ultima riga (se nota senza leggere tutto)
+    rows: object                          # funzione -> iteratore di (numero riga, celle)
+
+
+def _cells(row) -> list[str]:
+    cells = [fmt_cell(v) for v in row]
+    while cells and not cells[-1]:
+        cells.pop()
+    return cells
+
+
+def xlsx_sheets(data: bytes):
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    try:
-        names = wb.sheetnames
-        sel = parse_pages(o.pages, len(names))
-        parts = []
-        for i in sel:
-            ws = wb[names[i]]
-            lines = rows_to_text(ws.iter_rows(values_only=True))
-            parts.append(f"## Foglio {i + 1}: {names[i]}\n" + ("\n".join(lines) or "(vuoto)"))
-    finally:
-        wb.close()
-    return f"foglio di calcolo, {len(names)} fogli ({', '.join(names)})", "\n\n".join(parts)
+
+    def rows_of(ws):
+        def gen():
+            empty = 0
+            for r, row in enumerate(ws.iter_rows(min_row=1, values_only=True), 1):
+                cells = _cells(row)
+                empty = 0 if cells else empty + 1
+                if empty > 5000:          # righe vuote solo formattate fino a fine foglio
+                    return
+                yield r, cells
+        return gen
+
+    sheets = [Sheet(n, wb[n].max_row, rows_of(wb[n])) for n in wb.sheetnames]
+    return sheets, wb.close
 
 
-def xls_text(data: bytes, o: Opts) -> tuple[str, str]:
+def xls_sheets(data: bytes):
     import xlrd
     try:
         wb = xlrd.open_workbook(file_contents=data, on_demand=True)
     except Exception as e:  # noqa: BLE001
         raise DocError(f"File Excel non leggibile ({e})") from None
-    names = wb.sheet_names()
-    parts = []
-    for i in parse_pages(o.pages, len(names)):
+
+    def rows_of(sh):
+        def gen():
+            for r in range(sh.nrows):
+                row = []
+                for c in range(sh.ncols):
+                    cell = sh.cell(r, c)
+                    v = cell.value
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            v = xlrd.xldate_as_datetime(v, wb.datemode)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                        v = bool(v)
+                    row.append(v)
+                yield r + 1, _cells(row)
+        return gen
+
+    sheets = []
+    for i, n in enumerate(wb.sheet_names()):
         sh = wb.sheet_by_index(i)
-        rows = []
-        for r in range(sh.nrows):
-            row = []
-            for c in range(sh.ncols):
-                cell = sh.cell(r, c)
-                v = cell.value
-                if cell.ctype == xlrd.XL_CELL_DATE:
-                    try:
-                        v = xlrd.xldate_as_datetime(v, wb.datemode)
-                    except Exception:  # noqa: BLE001
-                        pass
-                elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
-                    v = bool(v)
-                row.append(v)
-            rows.append(row)
-        parts.append(f"## Foglio {i + 1}: {names[i]}\n" + ("\n".join(rows_to_text(rows)) or "(vuoto)"))
-    return f"foglio di calcolo (xls), {len(names)} fogli ({', '.join(names)})", "\n\n".join(parts)
+        sheets.append(Sheet(n, sh.nrows, rows_of(sh)))
+    return sheets, wb.release_resources
 
 
-def pptx_text(data: bytes, o: Opts) -> tuple[str, str]:
+def ods_sheets(data: bytes):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        root = ET.fromstring(z.read("content.xml"))
+    sheets = []
+    for t in root.iter(_q("table", "table")):
+        rows, r = [], 0
+        for row in t.iter(_q("table", "table-row")):
+            cells = []
+            for cell in row:
+                if cell.tag not in (_q("table", "table-cell"), _q("table", "covered-table-cell")):
+                    continue
+                txt = " ".join(_odf_inline(p).strip() for p in cell.iter(_q("text", "p")))
+                rep = int(cell.get(_q("table", "number-columns-repeated"), "1"))
+                cells.extend([txt] * (min(rep, 50) if txt else min(rep, 1)))
+            while cells and not cells[-1]:
+                cells.pop()
+            rep_rows = int(row.get(_q("table", "number-rows-repeated"), "1"))
+            for k in range(min(rep_rows, 1000) if cells else 0):
+                rows.append((r + k + 1, cells))
+            r += rep_rows
+        last = rows[-1][0] if rows else 0
+        sheets.append(Sheet(t.get(_q("table", "name"), "Foglio"), last, (lambda rr=rows: iter(rr))))
+    return sheets, (lambda: None)
+
+
+def sheets_output(head: str, sheets: list[Sheet], o: Opts) -> tuple[str, str]:
+    """Fogli scelti con pages, righe con rows; si ferma sempre a una riga completa e dice
+    da quale foglio e riga ripartire."""
+    n = len(sheets)
+    sel = parse_pages(o.pages, n)
+    lo, hi = parse_rows(o.rows)
+    head += f", {n} {'foglio' if n == 1 else 'fogli'} ({', '.join(sh.name for sh in sheets)})"
+    if o.pages:
+        head += f"; fogli richiesti: {o.pages}"
+    if o.rows:
+        head += f"; righe richieste: {o.rows}"
+    rows_arg = f", rows='{o.rows}'" if o.rows else ""
+    out, stop = [], None
+    for idx, si in enumerate(sel):
+        sh = sheets[si]
+        title = f"## Foglio {si + 1}: {sh.name}" + (f" (ultima riga {sh.last_row})" if sh.last_row else "")
+        if len(title) + 200 > o.budget.chars and idx > 0:
+            stop = stop_note(f"limite di {MAX_DOC_CHARS} caratteri raggiunto",
+                             f"pages='{fmt_ranges([x + 1 for x in sel[idx:]], n)}'{rows_arg}")
+            break
+        o.budget.chars -= len(title) + 1
+        lines, header, first, last, cut_at = [], None, None, None, None
+        for r, cells in sh.rows():
+            if not cells:
+                continue
+            line = "\t".join(cells)
+            if header is None:
+                header = (r, line)
+            if r < lo:
+                continue
+            if hi is not None and r > hi:
+                break
+            if not lines and header[0] < r:       # il blocco non parte dall'intestazione
+                hl = f"[intestazione, riga {header[0]}] {header[1]}"
+                if len(hl) + 1 <= o.budget.chars:
+                    o.budget.chars -= len(hl) + 1
+                    lines.append(hl)
+            if len(line) + 1 > o.budget.chars:
+                if first is None and not lines:   # una riga sola oltre il limite (raro)
+                    lines.append(o.budget.take(line, f"; riga {r} incompleta"))
+                    first = last = r
+                    cut_at = r + 1
+                else:
+                    cut_at = r
+                break
+            o.budget.chars -= len(line) + 1
+            lines.append(line)
+            first = r if first is None else first
+            last = r
+        if first is not None and (lo > 1 or hi is not None or cut_at):
+            title += f", righe {first}-{last}"
+        out.append(title + "\n" + ("\n".join(lines) if lines else "(nessun dato)"))
+        if cut_at:
+            end = f"{hi}" if hi is not None else ""
+            more = sel[idx + 1:]
+            nxt = (f"; poi pages='{fmt_ranges([x + 1 for x in more], n)}'{rows_arg} per i fogli seguenti"
+                   if more else "")
+            stop = stop_note(f"limite di {MAX_DOC_CHARS} caratteri raggiunto alla riga {last}",
+                             f"pages='{si + 1}', rows='{cut_at}-{end}'{nxt}")
+            break
+    if stop:
+        o.budget.truncated = True
+        out.append(stop)
+    return head, "\n\n".join(out)
+
+
+def pptx_slides(data: bytes) -> list[str]:
     from pptx import Presentation
     prs = Presentation(io.BytesIO(data))
-    slides = list(prs.slides)
 
     def shape_lines(shapes, out):
         for sh in shapes:
@@ -446,17 +612,16 @@ def pptx_text(data: bytes, o: Opts) -> tuple[str, str]:
             if getattr(sh, "has_table", False) and sh.has_table:
                 out.extend(rows_to_text([[c.text for c in r.cells] for r in sh.table.rows]))
 
-    parts = []
-    for i in parse_pages(o.pages, len(slides)):
-        s = slides[i]
+    slides = []
+    for s in prs.slides:
         lines: list[str] = []
         shape_lines(s.shapes, lines)
-        if s.has_notes_slide:
-            n = s.notes_slide.notes_text_frame.text.strip() if s.notes_slide.notes_text_frame else ""
+        if s.has_notes_slide and s.notes_slide.notes_text_frame is not None:
+            n = s.notes_slide.notes_text_frame.text.strip()
             if n:
                 lines.append(f"[note] {n}")
-        parts.append(f"--- diapositiva {i + 1} ---\n" + "\n".join(lines))
-    return f"presentazione, {len(slides)} diapositive", "\n\n".join(parts)
+        slides.append("\n".join(lines))
+    return slides
 
 
 # ---------------------------------------------------------------- OpenDocument
@@ -517,8 +682,6 @@ def odf_text(data: bytes, kind: str = "odt") -> str:
             elif c.tag == _q("text", "soft-page-break"):
                 lines.append(PAGE)
             elif c.tag == _q("table", "table"):
-                if kind == "ods":
-                    lines.append(PAGE)
                 lines.append(f"## {c.get(_q('table', 'name'), 'Tabella')}")
                 table(c)
                 lines.append("")
@@ -876,47 +1039,54 @@ def convert(name: str, data: bytes, o: Opts, depth: int = 0) -> list[Part]:
         return pdf_parts(name, data, o)
     if kind in CONTAINERS and kind not in MESSAGES:
         return container_parts(name, data, kind, o, depth)
+    head = f"{name}: "
     try:
-        if kind == "docx":
-            desc, text = "documento Word", docx_text(data)
-        elif kind == "xlsx":
-            desc, text = xlsx_text(data, o)
+        if kind in ("xlsx", "xls", "ods"):
+            opener = {"xlsx": xlsx_sheets, "xls": xls_sheets, "ods": ods_sheets}[kind]
+            sheets, close = opener(data)
+            try:
+                head, body = sheets_output(
+                    head + {"xlsx": "foglio di calcolo Excel", "xls": "foglio di calcolo Excel (.xls)",
+                            "ods": "foglio di calcolo OpenDocument"}[kind] + f", {size}", sheets, o)
+            finally:
+                close()
+            text = body
         elif kind == "pptx":
-            desc, text = pptx_text(data, o)
-        elif kind in ("odt", "ods", "odp"):
-            desc, text = {"odt": "documento", "ods": "foglio di calcolo", "odp": "presentazione"}[kind] \
-                + " OpenDocument", odf_text(data, kind)
-        elif kind == "xls":
-            desc, text = xls_text(data, o)
-        elif kind == "doc":
-            desc, text = "documento Word (vecchio formato .doc)", doc_text(data)
-        elif kind == "ppt":
-            desc, text = "presentazione (vecchio formato .ppt)", ppt_text(data)
-        elif kind == "rtf":
-            desc, text = "documento RTF", rtf_text(data)
-        elif kind == "eml":
-            desc, text = "messaggio email", eml_text(data)
-        elif kind == "text":
-            text = decode_text(data)
-            if ext_of(name) in ("html", "htm") or re.match(r"\s*<(!doctype html|html)", text[:200], re.I):
-                text = html_to_text(text)
-            desc = "testo"
-        elif kind == "msg":
-            desc, text = "messaggio Outlook (.msg)", msg_text(data)
+            slides = pptx_slides(data)
+            text = "\n".join(slides)
+            head, body = paged_output(head + f"presentazione PowerPoint, {size}", slides, kind, o)
         else:
-            raise DocError("formato non riconosciuto: non so estrarne il contenuto")
+            if o.rows:
+                raise DocError("rows vale solo per i fogli di calcolo (xlsx, xls, ods)")
+            if kind == "docx":
+                desc, text = "documento Word", docx_text(data)
+            elif kind in ("odt", "odp"):
+                desc, text = ("documento" if kind == "odt" else "presentazione") + " OpenDocument", \
+                    odf_text(data, kind)
+            elif kind == "doc":
+                desc, text = "documento Word (vecchio formato .doc)", doc_text(data)
+            elif kind == "ppt":
+                desc, text = "presentazione (vecchio formato .ppt)", ppt_text(data)
+            elif kind == "rtf":
+                desc, text = "documento RTF", rtf_text(data)
+            elif kind == "eml":
+                desc, text = "messaggio email", eml_text(data)
+            elif kind == "msg":
+                desc, text = "messaggio Outlook (.msg)", msg_text(data)
+            elif kind == "text":
+                text = decode_text(data)
+                if ext_of(name) in ("html", "htm") or re.match(r"\s*<(!doctype html|html)", text[:200], re.I):
+                    text = html_to_text(text)
+                desc = "testo"
+            else:
+                raise DocError("formato non riconosciuto: non so estrarne il contenuto")
+            head, body = paginated(head + f"{desc}, {size}", text, kind, o)
     except DocError:
         raise
     except Exception as e:  # noqa: BLE001
         raise DocError(f"{name}: lettura non riuscita ({type(e).__name__}: {e})") from None
-    head = f"{name}: {desc}, {size}"
-    if kind in ("xlsx", "xls", "pptx"):          # fogli e diapositive già scelti con pages
-        text = text.strip()
-        body = o.budget.take(text, "; per il resto usa pages (fogli o diapositive)") if text else "(nessun testo)"
-    else:
-        head, body = paginated(head, text, kind, o)
     out = [Part("text", text=head + "\n\n" + body)]
-    if kind in ("docx", "xlsx", "pptx", "odt", "ods", "odp") and len(text) < 200:
+    if kind in ("docx", "xlsx", "pptx", "odt", "ods", "odp") and len(text) < 200 and not o.text_only:
         imgs = _media_images(data, o)
         if imgs:
             out[0].text += f"\n[poco testo: incluse {len(imgs)} immagini contenute nel documento]"
@@ -927,25 +1097,17 @@ def convert(name: str, data: bytes, o: Opts, depth: int = 0) -> list[Part]:
 
 
 PAGE_CHARS = int(os.environ.get("PAGE_CHARS", "3000"))   # pagina "virtuale" senza impaginazione
-UNIT = {"ods": ("foglio", "fogli"), "odp": ("diapositiva", "diapositive"),
-        "ppt": ("diapositiva", "diapositive")}
+UNIT = {"odp": ("diapositiva", "diapositive"), "ppt": ("diapositiva", "diapositive"),
+        "pptx": ("diapositiva", "diapositive")}
 
 
-def split_pages(text: str) -> tuple[list[str], bool]:
-    """Pagine del testo: quelle salvate nel file (segni \f) se ci sono, altrimenti pezzi di
-    circa PAGE_CHARS caratteri tagliati tra un paragrafo e l'altro. Il secondo valore dice
-    se le pagine vengono dal file."""
-    text = re.sub(r"\f(?:\s*\f)+", PAGE, text.replace("\r\n", "\n"))
-    if PAGE in text:
-        pages = [p.strip() for p in text.split(PAGE)]
-        if pages and not pages[0]:
-            pages.pop(0)
-        return pages or [""], True
+def _chunk(text: str) -> list[str]:
+    """Pezzi di circa PAGE_CHARS caratteri, tagliati tra un paragrafo e l'altro."""
     pages, cur, size = [], [], 0
     for line in text.strip().split("\n"):
         while len(line) > PAGE_CHARS:
             if cur:
-                pages.append("\n".join(cur)); cur, size = [], 0
+                pages.append("\n".join(cur).strip()); cur, size = [], 0
             cut = line.rfind(" ", 0, PAGE_CHARS)
             cut = cut if cut > PAGE_CHARS // 2 else PAGE_CHARS
             pages.append(line[:cut]); line = line[cut:].lstrip()
@@ -954,41 +1116,63 @@ def split_pages(text: str) -> tuple[list[str], bool]:
         cur.append(line); size += len(line) + 1
     if cur or not pages:
         pages.append("\n".join(cur).strip())
-    return pages, False
+    return pages
 
 
-def paginated(head: str, text: str, kind: str, o: Opts) -> tuple[str, str]:
-    """Testo diviso in pagine, solo quelle scelte con pages, entro il limite di caratteri."""
-    pages, real = split_pages(text)
+def split_pages(text: str) -> tuple[list[str], bool]:
+    """Pagine del testo: quelle salvate nel file (segni \f) se ci sono e sono di dimensioni
+    plausibili, altrimenti pezzi di circa PAGE_CHARS caratteri (che ripartono comunque dalle
+    interruzioni di pagina). Il secondo valore dice se le pagine vengono dal file."""
+    text = re.sub(r"\f(?:\s*\f)+", PAGE, text.replace("\r\n", "\n"))
+    if PAGE not in text:
+        return _chunk(text), False
+    pieces = [p.strip() for p in text.split(PAGE)]
+    if pieces and not pieces[0]:
+        pieces.pop(0)
+    if pieces and max(len(p) for p in pieces) <= 4 * PAGE_CHARS:
+        return pieces, True
+    # solo qualche interruzione manuale e "pagine" enormi: meglio pezzi regolari
+    return [c for p in pieces for c in _chunk(p)] or [""], False
+
+
+def paged_output(head: str, pages: list[str], kind: str, o: Opts, note: str = "") -> tuple[str, str]:
+    """Pagine (o diapositive) scelte con pages; si ferma sempre alla fine di una pagina e
+    dice da quale ripartire."""
     n = len(pages)
     one, many = UNIT.get(kind, ("pagina", "pagine"))
     sel = parse_pages(o.pages, n)
-    if n > 1:
-        head += f", {n} {many}"
-        if kind not in UNIT:
-            head += (" (impaginazione salvata nel file: può differire un po' da come la vedi ora)"
-                     if real else f" (il file non contiene l'impaginazione: pagine di circa "
-                                  f"{PAGE_CHARS} caratteri)")
+    if n > 1 or kind in UNIT:
+        head += f", {n} {one if n == 1 else many}{note}"
         if len(sel) != n:
-            head += f"; lette: {o.pages}"
+            head += f"; richieste: {o.pages}"
     chunks = []
     for idx, i in enumerate(sel):
-        page = pages[i]
-        chunk = (f"--- {one} {i + 1} ---\n" if n > 1 else "") + (page or "(vuota)")
+        chunk = (f"--- {one} {i + 1} ---\n" if n > 1 else "") + (pages[i] or "(vuota)")
         if len(chunk) <= o.budget.chars:
             o.budget.chars -= len(chunk)
             chunks.append(chunk)
             continue
         o.budget.truncated = True
-        if idx == 0:                       # una pagina sola più lunga del limite
+        if idx == 0:                       # una pagina sola più lunga del limite (raro)
+            after = fmt_ranges([x + 1 for x in sel[1:]], n)
             chunks.append(o.budget.take(chunk, f"; {one} {i + 1} incompleta"
-                                               + (f", poi pages='{i + 2}-'" if i + 1 < n else "")))
+                                               + (f", poi pages='{after}'" if after else "")))
         else:
-            chunks.append(f"[... limite di {MAX_DOC_CHARS} caratteri raggiunto: per continuare "
-                          f"usa pages='{i + 1}-']")
+            chunks.append(stop_note(f"limite di {MAX_DOC_CHARS} caratteri raggiunto",
+                                    f"pages='{fmt_ranges([x + 1 for x in sel[idx:]], n)}'"))
         break
     body = "\n\n".join(chunks).strip() if any(p.strip() for p in pages) else "(nessun testo)"
     return head, body
+
+
+def paginated(head: str, text: str, kind: str, o: Opts) -> tuple[str, str]:
+    pages, real = split_pages(text)
+    note = ""
+    if len(pages) > 1 and kind not in UNIT:
+        note = (" (impaginazione salvata nel file: può differire un po' da come la vedi ora)" if real
+                else f" (il file non contiene un'impaginazione utilizzabile: pagine di circa "
+                     f"{PAGE_CHARS} caratteri)")
+    return paged_output(head, pages, kind, o, note)
 
 
 def container_parts(name: str, data: bytes, kind: str, o: Opts, depth: int) -> list[Part]:
@@ -1045,8 +1229,10 @@ def open_path(name: str, data: bytes, inner_path: list[str], o: Opts) -> tuple[s
 
 def read_document(name: str, data: bytes, inner_path: list[str] | None = None,
                   pages: str | None = None, as_images: bool = False, all_files: bool = False,
-                  password: str | None = None, max_images: int | None = None) -> list[Part]:
-    o = Opts(pages=pages, as_images=as_images, all_files=all_files, password=password)
+                  password: str | None = None, max_images: int | None = None,
+                  rows: str | None = None) -> list[Part]:
+    o = Opts(pages=pages, as_images=as_images, all_files=all_files, password=password,
+             rows=rows, text_only=max_images == 0)
     if max_images is not None:
         o.budget.images = max_images
     name, data = open_path(name, data, inner_path or [], o)
@@ -1056,5 +1242,5 @@ def read_document(name: str, data: bytes, inner_path: list[str] | None = None,
                                        "per vederle richiama senza text_only]"))
     elif o.budget.skipped_images:
         parts.append(Part("text", text=f"[{o.budget.skipped_images} immagini non incluse (massimo "
-                                       f"{MAX_DOC_IMAGES} per risposta): usa pages per le altre]"))
+                                       f"{MAX_DOC_IMAGES} per risposta)]"))
     return parts
