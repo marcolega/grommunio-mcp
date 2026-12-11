@@ -177,7 +177,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.16 . && \
+sudo docker build -t grommunio-mcp:1.17 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -185,7 +185,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.16 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.17 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -199,7 +199,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.16`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.17`) deve essere quello appena costruito.
 
 Verifica:
 

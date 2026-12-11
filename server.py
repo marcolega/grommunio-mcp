@@ -742,7 +742,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.16", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.17", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -985,6 +985,10 @@ WELL_KNOWN = {
 
 
 def all_mail_folders() -> list[Folder]:
+    # exchangelib tiene in memoria l'albero delle cartelle letto la prima volta: senza
+    # svuotarlo, cartelle create dopo (da Outlook, dal web...) non si vedono e i conteggi
+    # di messaggi e non letti restano quelli vecchi
+    account().root.clear_cache()
     root = account().msg_folder_root
     return [f for f in root.walk() if isinstance(f, Folder) and
             (f.folder_class in (None, "IPF.Note") or f.folder_class.startswith("IPF.Note"))]
