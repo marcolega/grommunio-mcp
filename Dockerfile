@@ -5,11 +5,15 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     TZ=Europe/Rome
 
+# bsdtar: archivi 7z, rar, cab, iso; antiword/catdoc: vecchi .doc e .ppt
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libarchive-tools antiword catdoc \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10090 --no-create-home app
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
-COPY server.py .
+COPY server.py documents.py ./
 
 USER app
 EXPOSE 8090

@@ -1,7 +1,7 @@
 services:
   grommunio-mcp:
     # versione dell'immagine costruita in locale: cambiala a ogni nuova build
-    image: grommunio-mcp:1.13
+    image: grommunio-mcp:1.14
     pull_policy: never          # immagine costruita in locale, non scaricarla
     container_name: grommunio-mcp
     restart: unless-stopped

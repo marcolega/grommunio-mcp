@@ -1,3 +1,12 @@
 mcp>=1.30,<2
 exchangelib>=5.6,<6
 tzdata
+# lettura degli allegati (documents.py)
+pypdfium2>=4.30,<6
+pillow>=10
+pillow-heif>=0.18
+python-docx>=1.1,<2
+openpyxl>=3.1,<4
+python-pptx>=1.0,<2
+xlrd>=2.0,<3
+striprtf>=0.0.26

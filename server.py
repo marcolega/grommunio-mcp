@@ -31,6 +31,8 @@ import time
 import urllib.parse
 from email.message import Message as _MimeHeaders
 import mimetypes
+
+import documents
 from exchangelib import (
     BASIC,
     DELEGATE,
@@ -302,6 +304,8 @@ def html_to_text(s: str) -> str:
     text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text)
     return text.strip()
 
+
+documents.html_to_text = html_to_text
 
 def body_text(item) -> str:
     b = getattr(item, "body", None)
@@ -738,7 +742,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.13", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.14", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1223,27 +1227,41 @@ async def read_email(message_id: str, mark_as_read: bool = False) -> dict:
     return await run(_do)
 
 
+def find_attachment(message_id: str, attachment_name: str):
+    """Allegato di file di un messaggio, per nome esatto (o senza maiuscole)."""
+    m = get_item(message_id)
+    atts = m.attachments or []
+    a = next((x for x in atts if x.name == attachment_name), None) or next(
+        (x for x in atts if (x.name or "").lower() == attachment_name.lower()), None)
+    if a is None:
+        names = ", ".join(x.name for x in atts) or "nessuno"
+        raise ValueError(f"Allegato '{attachment_name}' non trovato (presenti: {names})")
+    if not isinstance(a, FileAttachment):
+        raise ValueError(f"'{a.name}' è un messaggio allegato, non un file: aprilo con "
+                         "read_email o rimandalo con forward_email")
+    data = a.content or b""
+    if len(data) > MAX_GET_ATTACH_MB * 1024 * 1024:
+        raise ValueError(f"Allegato di {len(data) / 1048576:.1f} MB, oltre il limite di "
+                         f"{MAX_GET_ATTACH_MB:g} MB (MAX_GET_ATTACH_MB)")
+    return a, data
+
+
 @mcp.tool(annotations=RO)
-async def read_attachment_text(message_id: str, attachment_name: str) -> dict:
-    """Restituisce il contenuto di un allegato di testo (txt, csv, html, xml, json, ics, eml)."""
+async def read_attachment_text(message_id: str, attachment_name: str,
+                               inner_path: list[str] | None = None, pages: str | None = None,
+                               password: str | None = None) -> dict:
+    """Solo il testo di un allegato: testo semplice, PDF, Word, Excel, PowerPoint,
+    OpenDocument, RTF, email .eml; per gli archivi l'elenco dei file. Stessi parametri di
+    get_attachment, senza immagini (per scansioni e foto usa get_attachment)."""
     def _do():
-        m = get_item(message_id)
-        for a in m.attachments or []:
-            if a.name == attachment_name:
-                if not isinstance(a, FileAttachment):
-                    return {"name": a.name, "note": "allegato di tipo messaggio, aprilo con read_email"}
-                data = a.content or b""
-                ctype = (a.content_type or "").lower()
-                textual = ctype.startswith("text/") or a.name.lower().rsplit(".", 1)[-1] in {
-                    "txt", "csv", "html", "htm", "xml", "json", "ics", "eml", "md", "log"}
-                if not textual:
-                    return {"name": a.name, "size": len(data), "content_type": ctype,
-                            "note": "allegato non di testo: non leggibile da qui"}
-                text = data.decode("utf-8", errors="replace")
-                if ctype in ("text/html",) or a.name.lower().endswith((".html", ".htm")):
-                    text = html_to_text(text)
-                return {"name": a.name, "text": text[:MAX_BODY_CHARS]}
-        raise ValueError(f"Allegato '{attachment_name}' non trovato")
+        a, data = find_attachment(message_id, attachment_name)
+        try:
+            parts = documents.read_document(a.name, data, inner_path, pages=pages,
+                                            password=password, max_images=0)
+        except documents.DocError as e:
+            raise ValueError(str(e)) from None
+        text = "\n\n".join(p.text for p in parts if p.kind == "text")
+        return {"name": a.name, "text": text}
     return await run(_do)
 
 
@@ -1883,44 +1901,56 @@ async def delete_task(task_id: str) -> dict:
     return await run(_do)
 
 
-# tipi che il client riceve come immagine (gli altri come file incorporato)
-IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 MAX_GET_ATTACH_MB = float(os.environ.get("MAX_GET_ATTACH_MB", "20"))
 
 
 @mcp.tool(annotations=RO, structured_output=False)
-async def get_attachment(message_id: str, attachment_name: str) -> list:
-    """Restituisce l'allegato originale, così com'è, perché tu lo elabori (PDF, immagini,
-    Word, Excel, PowerPoint, archivi, qualunque formato). Le immagini arrivano come
-    immagine, gli altri file come risorsa incorporata (blob base64 con il tipo MIME).
-    Per i messaggi allegati usa read_email sul messaggio inoltrato o forward_email.
+async def get_attachment(message_id: str, attachment_name: str,
+                         inner_path: list[str] | None = None, pages: str | None = None,
+                         as_images: bool = False, all_files: bool = False,
+                         password: str | None = None, raw: bool = False) -> list:
+    """Legge un allegato e lo restituisce come testo e immagini.
+    - PDF: testo pagina per pagina; le pagine scansionate (senza testo) arrivano come immagine.
+      as_images=true manda le pagine come immagini (per grafici, timbri, impaginazione).
+    - Word (docx, doc), Excel (xlsx, xls), PowerPoint (pptx, ppt), OpenDocument (odt, ods,
+      odp), RTF, testo, csv, html, email .eml: testo (fogli come righe separate da tab).
+    - Immagini (anche TIFF a più pagine e HEIC): immagine.
+    - Archivi (zip, 7z, rar, tar, gz...) ed email .eml: elenco dei file; poi
+      inner_path=['cartella/file.pdf'] legge un file (per un archivio dentro un archivio un
+      elemento per livello), all_files=true li legge tutti insieme.
+    pages: '1-3,7' per pagine di PDF e TIFF, diapositive, fogli di calcolo (per numero).
+    password: per PDF o archivi protetti. raw=true: il file originale (risorsa incorporata),
+    solo per client che sanno leggerla.
+    Massimo 60.000 caratteri e 8 immagini per risposta: se non basta usa pages.
 
     attachment_name: nome esatto come restituito da read_email.
     """
     def _do():
-        m = get_item(message_id)
-        atts = m.attachments or []
-        a = next((x for x in atts if x.name == attachment_name), None) or next(
-            (x for x in atts if (x.name or "").lower() == attachment_name.lower()), None)
-        if a is None:
-            names = ", ".join(x.name for x in atts) or "nessuno"
-            raise ValueError(f"Allegato '{attachment_name}' non trovato (presenti: {names})")
-        if not isinstance(a, FileAttachment):
-            raise ValueError(f"'{a.name}' è un messaggio allegato, non un file")
-        data = a.content or b""
-        if len(data) > MAX_GET_ATTACH_MB * 1024 * 1024:
-            raise ValueError(f"Allegato di {len(data) / 1048576:.1f} MB, oltre il limite di "
-                             f"{MAX_GET_ATTACH_MB:g} MB (MAX_GET_ATTACH_MB)")
-        ctype = (a.content_type or "").lower().split(";")[0].strip()
-        if not ctype or ctype == "application/octet-stream":
-            ctype = mimetypes.guess_type(a.name)[0] or "application/octet-stream"
-        b64 = base64.b64encode(data).decode("ascii")
-        info = TextContent(type="text", text=f"{a.name} ({ctype}, {len(data)} byte)")
-        if ctype in IMAGE_TYPES:
-            return [info, ImageContent(type="image", data=b64, mimeType=ctype)]
-        uri = "attachment:///" + urllib.parse.quote(a.name)
-        return [info, EmbeddedResource(type="resource", resource=BlobResourceContents(
-            uri=uri, mimeType=ctype, blob=b64))]
+        a, data = find_attachment(message_id, attachment_name)
+        if raw:
+            ctype = (a.content_type or "").lower().split(";")[0].strip()
+            if not ctype or ctype == "application/octet-stream":
+                ctype = mimetypes.guess_type(a.name)[0] or "application/octet-stream"
+            uri = "attachment:///" + urllib.parse.quote(a.name)
+            return [TextContent(type="text", text=f"{a.name} ({ctype}, {len(data)} byte)"),
+                    EmbeddedResource(type="resource", resource=BlobResourceContents(
+                        uri=uri, mimeType=ctype, blob=base64.b64encode(data).decode("ascii")))]
+        try:
+            parts = documents.read_document(a.name, data, inner_path, pages=pages,
+                                            as_images=as_images, all_files=all_files,
+                                            password=password)
+        except documents.DocError as e:
+            raise ValueError(str(e)) from None
+        out: list = []
+        for p in parts:
+            if p.kind == "image":
+                out.append(ImageContent(type="image", data=base64.b64encode(p.data).decode("ascii"),
+                                        mimeType=p.mime))
+            elif out and isinstance(out[-1], TextContent):
+                out[-1] = TextContent(type="text", text=out[-1].text + "\n" + p.text)
+            else:
+                out.append(TextContent(type="text", text=p.text))
+        return out
     return await run(_do)
 
 
