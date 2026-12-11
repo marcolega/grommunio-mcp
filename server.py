@@ -2031,8 +2031,15 @@ def _compose_file_as(given, surname, company=None) -> str | None:
     return surname or given or company or None
 
 
+def contact_name(c) -> str | None:
+    """Nome da mostrare: alcuni contatti (es. sincronizzati dal telefono) hanno solo
+    "Salva come" o solo l'azienda, senza nome visualizzato."""
+    return (c.display_name or c.file_as or _compose_name(c.given_name, c.surname, c.company_name)
+            or c.nickname or None)
+
+
 def contact_dict(c, full: bool = False) -> dict:
-    d = {"ref": ref_for(c.id), "id": c.id, "name": c.display_name, "emails": contact_emails(c),
+    d = {"ref": ref_for(c.id), "id": c.id, "name": contact_name(c), "emails": contact_emails(c),
          "phones": contact_phones(c), "company": c.company_name, "source": "contatti"}
     if full:
         d.update({
@@ -2053,7 +2060,8 @@ def _digits(s: str | None) -> str:
 
 
 def _personal_contacts(fields: tuple = ()) -> list:
-    base = ("id", "changekey", "display_name", "email_addresses", "phone_numbers", "company_name")
+    base = ("id", "changekey", "display_name", "given_name", "surname", "file_as", "nickname",
+            "email_addresses", "phone_numbers", "company_name")
     return [c for c in account().contacts.all().only(*base, *fields) if isinstance(c, Contact)]
 
 
@@ -2065,9 +2073,9 @@ def _duplicates(emails: list[str], name: str | None, skip_id: str | None = None)
         if c.id == skip_id:
             continue
         same_mail = want & {e.lower() for e in contact_emails(c)}
-        same_name = name and (c.display_name or "").strip().lower() == name.strip().lower()
+        same_name = name and (contact_name(c) or "").strip().lower() == name.strip().lower()
         if same_mail or same_name:
-            out.append(f"{c.display_name} (ref {ref_for(c.id)})")
+            out.append(f"{contact_name(c)} (ref {ref_for(c.id)})")
     return out
 
 
@@ -2108,18 +2116,21 @@ def _apply_addresses(c, addresses: list[ContactAddress] | None, replace: bool) -
 
 @mcp.tool(annotations=RO)
 async def search_contacts(query: str, limit: int = 20) -> list[dict]:
-    """Cerca nei contatti personali (nome, email, azienda, numero di telefono) e nella rubrica
+    """Cerca nei contatti personali (nome, cognome, email, azienda, numero di telefono; le parole
+    possono essere in qualunque ordine) e nella rubrica
     del server (GAL). I contatti personali hanno un ref da usare con read_contact,
     update_contact e delete_contact. query vuota = elenca i contatti personali."""
     def _do():
         q = query.strip().lower()
+        words = q.split()
         qd = _digits(q) if len(_digits(q)) >= 4 else ""
         out, seen = [], set()
         for c in _personal_contacts():
             emails = contact_emails(c)
-            hay = [(c.display_name or "").lower(), (c.company_name or "").lower(),
-                   *(e.lower() for e in emails)]
-            hit = any(q in h for h in hay) or (
+            hay = " | ".join(x for x in (c.display_name, c.given_name, c.surname, c.file_as,
+                                          c.nickname, c.company_name, *emails) if x).lower()
+            # ogni parola deve comparire (in qualunque ordine: "mario rossi" trova "Rossi, Mario")
+            hit = all(w in hay for w in words) or (
                 qd and any(qd in _digits(p.phone_number) for p in (c.phone_numbers or [])))
             if hit:
                 out.append(contact_dict(c))
@@ -2296,7 +2307,7 @@ async def delete_contact(contact_id: str) -> dict:
         if not isinstance(c, Contact):
             raise ValueError("L'elemento indicato non è un contatto")
         c.move_to_trash()
-        return {"status": "contatto cancellato", "name": c.display_name}
+        return {"status": "contatto cancellato", "name": contact_name(c)}
     return await run(_do)
 
 
