@@ -742,7 +742,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.14", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.15", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1244,25 +1244,6 @@ def find_attachment(message_id: str, attachment_name: str):
         raise ValueError(f"Allegato di {len(data) / 1048576:.1f} MB, oltre il limite di "
                          f"{MAX_GET_ATTACH_MB:g} MB (MAX_GET_ATTACH_MB)")
     return a, data
-
-
-@mcp.tool(annotations=RO)
-async def read_attachment_text(message_id: str, attachment_name: str,
-                               inner_path: list[str] | None = None, pages: str | None = None,
-                               password: str | None = None) -> dict:
-    """Solo il testo di un allegato: testo semplice, PDF, Word, Excel, PowerPoint,
-    OpenDocument, RTF, email .eml; per gli archivi l'elenco dei file. Stessi parametri di
-    get_attachment, senza immagini (per scansioni e foto usa get_attachment)."""
-    def _do():
-        a, data = find_attachment(message_id, attachment_name)
-        try:
-            parts = documents.read_document(a.name, data, inner_path, pages=pages,
-                                            password=password, max_images=0)
-        except documents.DocError as e:
-            raise ValueError(str(e)) from None
-        text = "\n\n".join(p.text for p in parts if p.kind == "text")
-        return {"name": a.name, "text": text}
-    return await run(_do)
 
 
 @write_tool(annotations=WRITE)
@@ -1908,20 +1889,25 @@ MAX_GET_ATTACH_MB = float(os.environ.get("MAX_GET_ATTACH_MB", "20"))
 async def get_attachment(message_id: str, attachment_name: str,
                          inner_path: list[str] | None = None, pages: str | None = None,
                          as_images: bool = False, all_files: bool = False,
+                         text_only: bool = False,
                          password: str | None = None, raw: bool = False) -> list:
     """Legge un allegato e lo restituisce come testo e immagini.
     - PDF: testo pagina per pagina; le pagine scansionate (senza testo) arrivano come immagine.
       as_images=true manda le pagine come immagini (per grafici, timbri, impaginazione).
     - Word (docx, doc), Excel (xlsx, xls), PowerPoint (pptx, ppt), OpenDocument (odt, ods,
-      odp), RTF, testo, csv, html, email .eml: testo (fogli come righe separate da tab).
+      odp), RTF, testo, csv, html: testo (fogli come righe separate da tab).
+    - Email allegate (.eml, Outlook .msg): intestazioni, testo ed elenco degli allegati.
     - Immagini (anche TIFF a più pagine e HEIC): immagine.
-    - Archivi (zip, 7z, rar, tar, gz...) ed email .eml: elenco dei file; poi
-      inner_path=['cartella/file.pdf'] legge un file (per un archivio dentro un archivio un
-      elemento per livello), all_files=true li legge tutti insieme.
-    pages: '1-3,7' per pagine di PDF e TIFF, diapositive, fogli di calcolo (per numero).
+    - Archivi (zip, 7z, rar, tar, gz...): elenco dei file. Per archivi ed email allegate,
+      inner_path=['cartella/file.pdf'] legge un file o un allegato (per un contenitore dentro
+      un altro, un elemento per livello); all_files=true legge tutti i file di un archivio.
+    pages: '1-3,7' sceglie pagine (PDF, Word, OpenDocument, TIFF, testo...), diapositive o
+    fogli di calcolo (per numero). Per Word e .odt valgono le pagine salvate nel file; se il
+    file non le contiene (testo, RTF, email...) le pagine sono pezzi di circa 3000 caratteri.
+    text_only=true: solo testo, niente immagini (meno pesante se bastano le parole).
     password: per PDF o archivi protetti. raw=true: il file originale (risorsa incorporata),
     solo per client che sanno leggerla.
-    Massimo 60.000 caratteri e 8 immagini per risposta: se non basta usa pages.
+    Massimo 60.000 caratteri e 8 immagini per risposta: l'avviso dice come leggere il resto.
 
     attachment_name: nome esatto come restituito da read_email.
     """
@@ -1938,7 +1924,8 @@ async def get_attachment(message_id: str, attachment_name: str,
         try:
             parts = documents.read_document(a.name, data, inner_path, pages=pages,
                                             as_images=as_images, all_files=all_files,
-                                            password=password)
+                                            password=password,
+                                            max_images=0 if text_only else None)
         except documents.DocError as e:
             raise ValueError(str(e)) from None
         out: list = []

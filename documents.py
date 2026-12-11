@@ -282,7 +282,7 @@ def pdf_parts(name: str, data: bytes, o: Opts) -> list[Part]:
             page.close()
     finally:
         pdf.close()
-    head = f"{name}: PDF, {n} pagine"
+    head = f"{name}: PDF, {n} {'pagina' if n == 1 else 'pagine'}"
     if len(sel) != n:
         head += f" (lette: {o.pages or ', '.join(str(i + 1) for i in sel)})"
     if scanned:
@@ -300,6 +300,36 @@ def pdf_parts(name: str, data: bytes, o: Opts) -> list[Part]:
 
 # ---------------------------------------------------------------- Office (OOXML)
 
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+PAGE = "\f"      # segno di interruzione di pagina nel testo estratto
+
+
+def _w_text(el, out: list[str]) -> None:
+    """Testo di un elemento Word in ordine, con \f dove inizia una nuova pagina."""
+    for c in el:
+        tag = c.tag
+        if tag in (_W + "del", _W + "delText", _W + "instrText", _MC_FALLBACK):
+            continue                        # testo cancellato, codici di campo, copie di riserva
+        if tag == _W + "t":
+            out.append(c.text or "")
+        elif tag == _W + "tab":
+            out.append("\t")
+        elif tag in (_W + "br", _W + "cr"):
+            out.append(PAGE if c.get(_W + "type") == "page" else "\n")
+        elif tag == _W + "lastRenderedPageBreak":
+            out.append(PAGE)                # dove Word aveva iniziato una pagina all'ultimo salvataggio
+        elif tag == _W + "pPr":
+            pb = c.find(_W + "pageBreakBefore")
+            if pb is not None and pb.get(_W + "val", "true") not in ("0", "false", "off"):
+                out.append(PAGE)
+        elif tag == _W + "p":               # paragrafi annidati (caselle di testo)
+            out.append("\n")
+            _w_text(c, out)
+        else:
+            _w_text(c, out)
+
+
 def docx_text(data: bytes) -> str:
     import docx
     from docx.table import Table
@@ -308,27 +338,35 @@ def docx_text(data: bytes) -> str:
     lines: list[str] = []
 
     def para(p):
-        t = p.text.strip()
-        if not t:
-            return
+        buf: list[str] = []
+        _w_text(p._p, buf)
+        segs = "".join(buf).split(PAGE)
         style = (p.style.name if p.style is not None else "") or ""
         m = re.match(r"(?:Heading|Titolo)\s*(\d)", style)
-        if m:
-            t = "#" * int(m.group(1)) + " " + t
-        elif style.startswith("Title"):
-            t = "# " + t
-        elif "List" in style or "Elenco" in style:
-            t = "- " + t
-        lines.append(t)
+        prefix = ("#" * int(m.group(1)) + " " if m else "# " if style.startswith("Title")
+                  else "- " if ("List" in style or "Elenco" in style) else "")
+        for j, seg in enumerate(segs):
+            if j:
+                lines.append(PAGE)
+            seg = seg.strip()
+            if seg:
+                lines.append(prefix + seg)
+                prefix = ""
 
     def table(tb):
         for row in tb.rows:
-            seen, cells = set(), []
+            seen, cells, brk = set(), [], False
             for c in row.cells:
                 if id(c._tc) in seen:
                     continue
                 seen.add(id(c._tc))
-                cells.append(" ".join(x.strip() for x in c.text.split("\n") if x.strip()))
+                buf: list[str] = []
+                _w_text(c._tc, buf)
+                t = "".join(buf)
+                brk = brk or PAGE in t
+                cells.append(" ".join(x.strip() for x in re.split(r"[\n\f]", t) if x.strip()))
+            if brk:
+                lines.append(PAGE)
             if any(cells):
                 lines.append("\t".join(cells))
         lines.append("")
@@ -444,6 +482,8 @@ def _odf_inline(el) -> str:
             out.append("\t")
         elif c.tag == _q("text", "line-break"):
             out.append("\n")
+        elif c.tag == _q("text", "soft-page-break"):
+            out.append(PAGE)
         elif c.tag in (_q("text", "note"),):
             pass
         else:
@@ -452,7 +492,7 @@ def _odf_inline(el) -> str:
     return "".join(out)
 
 
-def odf_text(data: bytes) -> str:
+def odf_text(data: bytes, kind: str = "odt") -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         root = ET.fromstring(z.read("content.xml"))
     lines: list[str] = []
@@ -474,13 +514,16 @@ def odf_text(data: bytes) -> str:
                 walk(c)
                 if len(lines) > start:
                     lines[start] = "- " + lines[start]
+            elif c.tag == _q("text", "soft-page-break"):
+                lines.append(PAGE)
             elif c.tag == _q("table", "table"):
+                if kind == "ods":
+                    lines.append(PAGE)
                 lines.append(f"## {c.get(_q('table', 'name'), 'Tabella')}")
                 table(c)
                 lines.append("")
             elif c.tag == _q("draw", "page"):
-                slide[0] += 1
-                lines.append(f"--- diapositiva {slide[0]} ---")
+                lines.append(PAGE)
                 walk(c)
             else:
                 walk(c)
@@ -598,7 +641,8 @@ def detect(name: str, data: bytes) -> str:
     return "unknown"
 
 
-CONTAINERS = {"zip", "tar", "compressed", "bsdtar", "eml"}
+CONTAINERS = {"zip", "tar", "compressed", "bsdtar", "eml", "msg"}
+MESSAGES = {"eml", "msg"}     # contenitori che si leggono come testo, allegati con inner_path
 
 
 def _skip(name: str) -> bool:
@@ -634,6 +678,8 @@ def list_entries(name: str, data: bytes, kind: str, o: Opts) -> list[Entry]:
     if kind == "eml":
         msg = email.message_from_bytes(data, policy=email.policy.default)
         return [Entry(n, len(b)) for n, b in _eml_attachments(msg)]
+    if kind == "msg":
+        return [Entry(n, len(b)) for n, b in _msg_attachments(data)]
     raise DocError("Non è un archivio")
 
 
@@ -700,6 +746,13 @@ def read_entry(name: str, data: bytes, kind: str, entry: str, o: Opts) -> bytes:
         if hit is None:
             raise DocError(f"Allegato '{entry}' non c'è nel messaggio {name}")
         return hit
+    if kind == "msg":
+        atts = _msg_attachments(data)
+        hit = next((b for n, b in atts if n == entry), None) or next(
+            (b for n, b in atts if n.lower() == entry.lower()), None)
+        if hit is None:
+            raise DocError(f"Allegato '{entry}' non c'è nel messaggio {name}")
+        return hit
     raise DocError("Non è un archivio")
 
 
@@ -737,6 +790,65 @@ def eml_text(data: bytes) -> str:
     return "\n".join(lines) + "\n\n" + text.strip()
 
 
+def _open_msg(data: bytes):
+    import extract_msg
+    try:
+        return extract_msg.openMsg(data, delayAttachments=False, errorBehavior=extract_msg.enums.ErrorBehavior.SUPPRESS_ALL)
+    except Exception as e:  # noqa: BLE001
+        raise DocError(f"Messaggio Outlook (.msg) non leggibile ({e})") from None
+
+
+def _safe_name(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\r\n]+', "_", s).strip()[:80] or "messaggio"
+
+
+def _msg_attachments(data: bytes) -> list[tuple[str, bytes]]:
+    msg = _open_msg(data)
+    out, used = [], set()
+    try:
+        for i, a in enumerate(getattr(msg, "attachments", None) or [], 1):
+            payload = getattr(a, "data", None)
+            if isinstance(payload, (bytes, bytearray)):
+                n = (getattr(a, "longFilename", None) or getattr(a, "shortFilename", None)
+                     or getattr(a, "displayName", None) or f"allegato{i}")
+                b = bytes(payload)
+            elif hasattr(payload, "exportBytes"):          # messaggio Outlook allegato
+                n = _safe_name(getattr(payload, "subject", None) or f"messaggio{i}") + ".msg"
+                b = payload.exportBytes()
+            else:
+                continue
+            base, k = n, 2
+            while n.lower() in used:                       # nomi doppi: "foto.jpg (2)"
+                n, k = f"{base} ({k})", k + 1
+            used.add(n.lower())
+            out.append((n, b))
+    finally:
+        msg.close()
+    return out
+
+
+def msg_text(data: bytes) -> str:
+    msg = _open_msg(data)
+    try:
+        lines = []
+        for label, attr in (("From", "sender"), ("To", "to"), ("Cc", "cc"), ("Date", "date"),
+                            ("Subject", "subject")):
+            v = getattr(msg, attr, None)
+            if v:
+                lines.append(f"{label}: {v}")
+        text = getattr(msg, "body", None) or ""
+        if not text.strip():
+            h = getattr(msg, "htmlBody", None)
+            if h:
+                text = html_to_text(h.decode("utf-8", "replace") if isinstance(h, bytes) else h)
+    finally:
+        msg.close()
+    atts = _msg_attachments(data)
+    if atts:
+        lines.append("Allegati: " + ", ".join(f"{n} ({human(len(b))})" for n, b in atts))
+    return "\n".join(lines) + "\n\n" + text.replace("\r\n", "\n").strip()
+
+
 # ---------------------------------------------------------------- punto d'ingresso
 
 def _media_images(data: bytes, o: Opts) -> list[Part]:
@@ -762,7 +874,7 @@ def convert(name: str, data: bytes, o: Opts, depth: int = 0) -> list[Part]:
         return image_parts(name, data, o)
     if kind == "pdf":
         return pdf_parts(name, data, o)
-    if kind in CONTAINERS and kind != "eml":
+    if kind in CONTAINERS and kind not in MESSAGES:
         return container_parts(name, data, kind, o, depth)
     try:
         if kind == "docx":
@@ -773,7 +885,7 @@ def convert(name: str, data: bytes, o: Opts, depth: int = 0) -> list[Part]:
             desc, text = pptx_text(data, o)
         elif kind in ("odt", "ods", "odp"):
             desc, text = {"odt": "documento", "ods": "foglio di calcolo", "odp": "presentazione"}[kind] \
-                + " OpenDocument", odf_text(data)
+                + " OpenDocument", odf_text(data, kind)
         elif kind == "xls":
             desc, text = xls_text(data, o)
         elif kind == "doc":
@@ -790,25 +902,93 @@ def convert(name: str, data: bytes, o: Opts, depth: int = 0) -> list[Part]:
                 text = html_to_text(text)
             desc = "testo"
         elif kind == "msg":
-            raise DocError("messaggio Outlook (.msg): formato non ancora supportato")
+            desc, text = "messaggio Outlook (.msg)", msg_text(data)
         else:
             raise DocError("formato non riconosciuto: non so estrarne il contenuto")
     except DocError:
         raise
     except Exception as e:  # noqa: BLE001
         raise DocError(f"{name}: lettura non riuscita ({type(e).__name__}: {e})") from None
-    text = text.strip()
     head = f"{name}: {desc}, {size}"
-    out = [Part("text", text=head + "\n\n" + (o.budget.take(text, "; usa pages per leggere il resto")
-                                                if text else "(nessun testo)"))]
+    if kind in ("xlsx", "xls", "pptx"):          # fogli e diapositive già scelti con pages
+        text = text.strip()
+        body = o.budget.take(text, "; per il resto usa pages (fogli o diapositive)") if text else "(nessun testo)"
+    else:
+        head, body = paginated(head, text, kind, o)
+    out = [Part("text", text=head + "\n\n" + body)]
     if kind in ("docx", "xlsx", "pptx", "odt", "ods", "odp") and len(text) < 200:
         imgs = _media_images(data, o)
         if imgs:
             out[0].text += f"\n[poco testo: incluse {len(imgs)} immagini contenute nel documento]"
             out += imgs
-    if kind == "eml":
+    if kind in MESSAGES and "\nAllegati: " in text:
         out[0].text += "\n[per leggere un allegato del messaggio: inner_path=[..., 'nome allegato']]"
     return out
+
+
+PAGE_CHARS = int(os.environ.get("PAGE_CHARS", "3000"))   # pagina "virtuale" senza impaginazione
+UNIT = {"ods": ("foglio", "fogli"), "odp": ("diapositiva", "diapositive"),
+        "ppt": ("diapositiva", "diapositive")}
+
+
+def split_pages(text: str) -> tuple[list[str], bool]:
+    """Pagine del testo: quelle salvate nel file (segni \f) se ci sono, altrimenti pezzi di
+    circa PAGE_CHARS caratteri tagliati tra un paragrafo e l'altro. Il secondo valore dice
+    se le pagine vengono dal file."""
+    text = re.sub(r"\f(?:\s*\f)+", PAGE, text.replace("\r\n", "\n"))
+    if PAGE in text:
+        pages = [p.strip() for p in text.split(PAGE)]
+        if pages and not pages[0]:
+            pages.pop(0)
+        return pages or [""], True
+    pages, cur, size = [], [], 0
+    for line in text.strip().split("\n"):
+        while len(line) > PAGE_CHARS:
+            if cur:
+                pages.append("\n".join(cur)); cur, size = [], 0
+            cut = line.rfind(" ", 0, PAGE_CHARS)
+            cut = cut if cut > PAGE_CHARS // 2 else PAGE_CHARS
+            pages.append(line[:cut]); line = line[cut:].lstrip()
+        if size + len(line) > PAGE_CHARS and cur:
+            pages.append("\n".join(cur).strip()); cur, size = [], 0
+        cur.append(line); size += len(line) + 1
+    if cur or not pages:
+        pages.append("\n".join(cur).strip())
+    return pages, False
+
+
+def paginated(head: str, text: str, kind: str, o: Opts) -> tuple[str, str]:
+    """Testo diviso in pagine, solo quelle scelte con pages, entro il limite di caratteri."""
+    pages, real = split_pages(text)
+    n = len(pages)
+    one, many = UNIT.get(kind, ("pagina", "pagine"))
+    sel = parse_pages(o.pages, n)
+    if n > 1:
+        head += f", {n} {many}"
+        if kind not in UNIT:
+            head += (" (impaginazione salvata nel file: può differire un po' da come la vedi ora)"
+                     if real else f" (il file non contiene l'impaginazione: pagine di circa "
+                                  f"{PAGE_CHARS} caratteri)")
+        if len(sel) != n:
+            head += f"; lette: {o.pages}"
+    chunks = []
+    for idx, i in enumerate(sel):
+        page = pages[i]
+        chunk = (f"--- {one} {i + 1} ---\n" if n > 1 else "") + (page or "(vuota)")
+        if len(chunk) <= o.budget.chars:
+            o.budget.chars -= len(chunk)
+            chunks.append(chunk)
+            continue
+        o.budget.truncated = True
+        if idx == 0:                       # una pagina sola più lunga del limite
+            chunks.append(o.budget.take(chunk, f"; {one} {i + 1} incompleta"
+                                               + (f", poi pages='{i + 2}-'" if i + 1 < n else "")))
+        else:
+            chunks.append(f"[... limite di {MAX_DOC_CHARS} caratteri raggiunto: per continuare "
+                          f"usa pages='{i + 1}-']")
+        break
+    body = "\n\n".join(chunks).strip() if any(p.strip() for p in pages) else "(nessun testo)"
+    return head, body
 
 
 def container_parts(name: str, data: bytes, kind: str, o: Opts, depth: int) -> list[Part]:
@@ -873,7 +1053,7 @@ def read_document(name: str, data: bytes, inner_path: list[str] | None = None,
     parts = convert(name, data, o)
     if o.budget.skipped_images and max_images == 0:
         parts.append(Part("text", text=f"[{o.budget.skipped_images} pagine o immagini senza testo: "
-                                       "per vederle usa get_attachment]"))
+                                       "per vederle richiama senza text_only]"))
     elif o.budget.skipped_images:
         parts.append(Part("text", text=f"[{o.budget.skipped_images} immagini non incluse (massimo "
                                        f"{MAX_DOC_IMAGES} per risposta): usa pages per le altre]"))

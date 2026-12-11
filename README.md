@@ -39,7 +39,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 | Area | Strumenti |
 |---|---|
 | Generale | `whoami` (casella, account di servizio e livello del client), `upload_link` (link monouso per caricare un file da allegare) |
-| Posta, lettura | `list_folders`, `search_emails`, `read_email`, `read_attachment_text`, `get_attachment` |
+| Posta, lettura | `list_folders`, `search_emails`, `read_email`, `get_attachment` |
 | Posta, scrittura | `send_email`, `create_draft`, `send_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
 | Calendario | `list_events`, `read_event`, `create_event`, `update_event`, `delete_event` |
 | Attività | `list_tasks`, `read_task`, `create_task`, `update_task`, `complete_task`, `delete_task` |
@@ -177,7 +177,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.14 . && \
+sudo docker build -t grommunio-mcp:1.15 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -185,7 +185,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.14 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.15 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -199,7 +199,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.14`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.15`) deve essere quello appena costruito.
 
 Verifica:
 
@@ -284,12 +284,13 @@ Se cambi la password dell'account di servizio, aggiornala in `EWS_PASSWORD` e fa
 - **Ricerca**: se il filtro lato server non funziona, ripiega su una ricerca locale sugli ultimi 1000 messaggi.
 - **Allegati in lettura**: il client MCP di claude.ai accetta solo testo e immagini, quindi gli allegati vengono convertiti nel container (`documents.py`). `get_attachment` restituisce:
   - **PDF**: testo pagina per pagina; le pagine senza testo (scansioni) arrivano come immagine. `as_images=true` manda le pagine come immagini (grafici, timbri, impaginazione);
-  - **Word** (docx, doc), **Excel** (xlsx, xls), **PowerPoint** (pptx, ppt), **OpenDocument** (odt, ods, odp), **RTF**, testo, csv, html, email **.eml**: testo, con titoli, elenchi e tabelle (celle separate da tab). Se un documento Office contiene quasi solo immagini, arrivano anche quelle;
+  - **Word** (docx, doc), **Excel** (xlsx, xls), **PowerPoint** (pptx, ppt), **OpenDocument** (odt, ods, odp), **RTF**, testo, csv, html: testo, con titoli, elenchi e tabelle (celle separate da tab). Se un documento Office contiene quasi solo immagini, arrivano anche quelle. I file di testo arrivano così come sono (convertiti solo in Unicode); l'HTML diventa testo leggibile;
+  - **email allegate** (.eml e Outlook **.msg**): intestazioni, testo ed elenco degli allegati, che si aprono con `inner_path` (anche un .msg dentro un .msg);
   - **immagini** (jpg, png, gif, webp, bmp, TIFF a più pagine, HEIC): immagine, ridotta a 2000 pixel sul lato lungo se più grande;
-  - **archivi** (zip, 7z, rar, tar, tar.gz/bz2/xz, gz, cab, iso) ed email .eml: elenco dei file. `inner_path=['cartella/file.pdf']` legge un file dell'archivio (per un archivio dentro un archivio, un elemento per livello: `['a.zip', 'b.zip', 'file.xlsx']`); `all_files=true` li legge tutti in una risposta;
-  - `pages` (`'1-3,7'`) sceglie pagine di PDF e TIFF, diapositive o fogli di calcolo (per numero); `password` apre PDF e archivi protetti (anche zip AES); `raw=true` restituisce il file originale come risorsa incorporata, per i client che la sanno leggere.
+  - **archivi** (zip, 7z, rar, tar, tar.gz/bz2/xz, gz, cab, iso): elenco dei file. `inner_path=['cartella/file.pdf']` legge un file dell'archivio (per un archivio dentro un archivio, un elemento per livello: `['a.zip', 'b.zip', 'file.xlsx']`); `all_files=true` li legge tutti in una risposta;
+  - `pages` (`'1-3,7'`) sceglie pagine, diapositive o fogli (per numero) in tutti i formati. Per Word (docx) e OpenDocument (odt) valgono le pagine salvate nel file: Word e LibreOffice, salvando, segnano dove cadevano le interruzioni di pagina, oltre a quelle inserite a mano. Se il file non le contiene (documenti generati da programmi, testo, RTF, email) le pagine sono pezzi di circa `PAGE_CHARS` caratteri (predefinito 3000, circa una pagina stampata), e la risposta lo dice; `text_only=true` restituisce solo il testo, senza immagini; `password` apre PDF e archivi protetti (anche zip AES); `raw=true` restituisce il file originale come risorsa incorporata, per i client che la sanno leggere.
 
-  Per risposta: al massimo `MAX_DOC_CHARS` caratteri (predefinito 60.000) e `MAX_DOC_IMAGES` immagini (predefinito 8); oltre, il testo è troncato e l'avviso suggerisce `pages`. Allegati e file estratti fino a `MAX_GET_ATTACH_MB` (predefinito 20 MB). `read_attachment_text` fa lo stesso ma solo testo, senza immagini. I messaggi Outlook `.msg` non sono ancora supportati.
+  Per risposta: al massimo `MAX_DOC_CHARS` caratteri (predefinito 60.000) e `MAX_DOC_IMAGES` immagini (predefinito 8); oltre, la risposta si ferma e indica da quale pagina continuare (`pages='5-'`). Allegati e file estratti fino a `MAX_GET_ATTACH_MB` (predefinito 20 MB). 
 - **Allegati da URL (protezione SSRF)**: il container sta nella LAN, quindi `attach_url` accetta solo indirizzi IP pubblici. Rifiuta 192.168.x, 10.x, 172.16-31.x, 127.x, 169.254.x, 100.64.x e gli IPv6 locali, con un controllo dopo la risoluzione DNS e a ogni redirect (massimo 5). La connessione usa l'IP già controllato, così un nome non può cambiare indirizzo tra controllo e download. Gli altri limiti: niente indirizzi con utente e password, timeout di 60 s per operazione e 180 s in tutto, interruzione appena si supera il limite di dimensione.
 - **Allegati in uscita**: il messaggio viene prima salvato in Bozze, poi gli si aggiungono gli allegati e infine viene inviato (copia in Posta inviata). È la sequenza che funziona con qualsiasi server EWS. In base64 un file pesa circa un terzo in più, quindi 20 MB di allegati sono circa 27 MB di richiesta: per questo nginx ha `client_max_body_size 30m` e il container `mem_limit: 512m`.
 - **Variabili superate**: `MCP_SECRET` e `MCP_MAILBOXES` sono ancora accettate per compatibilità, sempre con livello `full`. Preferisci le righe `CLIENT_*`.
