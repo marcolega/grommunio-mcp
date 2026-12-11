@@ -738,7 +738,7 @@ def download_url(url: str, budget: int) -> FileAttachment:
         if u.query:
             path += "?" + u.query
         try:
-            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.12", "Accept": "*/*",
+            conn.request("GET", path, headers={"User-Agent": "grommunio-mcp/1.13", "Accept": "*/*",
                                                "Accept-Encoding": "identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
@@ -1081,7 +1081,8 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
-NO_DELETE_TOOLS = {"move_email", "delete_email", "delete_event", "delete_task"}
+NO_DELETE_TOOLS = {"move_email", "delete_email", "delete_event", "delete_task",
+                   "delete_contact"}
 
 
 def check_access(fn):
@@ -1925,35 +1926,377 @@ async def get_attachment(message_id: str, attachment_name: str) -> list:
 
 # ----- contatti
 
+# tipi di telefono: nome semplice -> etichetta EWS (si accettano anche le etichette EWS)
+PHONE_TYPES = {
+    "mobile": "MobilePhone", "work": "BusinessPhone", "work2": "BusinessPhone2",
+    "home": "HomePhone", "home2": "HomePhone2", "work_fax": "BusinessFax", "home_fax": "HomeFax",
+    "other_fax": "OtherFax", "other": "OtherTelephone", "company": "CompanyMainPhone",
+    "assistant": "AssistantPhone", "car": "CarPhone", "pager": "Pager", "primary": "PrimaryPhone",
+    "callback": "Callback", "radio": "RadioPhone", "isdn": "Isdn", "telex": "Telex", "tty": "TtyTddPhone",
+}
+PHONE_ALIASES = {"cellulare": "mobile", "cell": "mobile", "lavoro": "work", "ufficio": "work",
+                 "business": "work", "casa": "home", "fax": "work_fax", "altro": "other",
+                 "centralino": "company", "auto": "car"}
+ADDRESS_TYPES = {"work": "Business", "home": "Home", "other": "Other"}
+ADDRESS_ALIASES = {"lavoro": "work", "ufficio": "work", "business": "work", "casa": "home",
+                   "altro": "other"}
+_PHONE_NAME = {v: k for k, v in PHONE_TYPES.items()}
+_ADDRESS_NAME = {v: k for k, v in ADDRESS_TYPES.items()}
+EMAIL_LABELS = ("EmailAddress1", "EmailAddress2", "EmailAddress3")
+
+
+class ContactPhone(BaseModel):
+    """Numero di telefono di un contatto."""
+    type: str = Field("mobile", description="mobile, work, work2, home, home2, work_fax, home_fax, "
+                      "other, company (centralino), assistant, car, pager... (anche cellulare, "
+                      "ufficio, casa, fax, altro)")
+    number: str = Field(description="Numero, es. +39 333 1234567; in update_contact \"\" toglie "
+                        "il numero di quel tipo")
+
+
+class ContactAddress(BaseModel):
+    """Indirizzo postale di un contatto."""
+    type: str = Field("work", description="work, home oppure other (anche ufficio, casa, altro)")
+    street: str | None = None
+    city: str | None = None
+    state: str | None = Field(None, description="Provincia o stato")
+    zipcode: str | None = Field(None, description="CAP")
+    country: str | None = None
+
+
+def _phone_label(t: str) -> str:
+    k = (t or "mobile").strip()
+    if k in _PHONE_NAME:
+        return k
+    k = PHONE_ALIASES.get(k.lower(), k.lower())
+    if k in PHONE_TYPES:
+        return PHONE_TYPES[k]
+    for label in _PHONE_NAME:
+        if label.lower() == k:
+            return label
+    raise ValueError(f"Tipo di telefono '{t}' sconosciuto (usa: {', '.join(PHONE_TYPES)})")
+
+
+def _address_label(t: str) -> str:
+    k = (t or "work").strip().lower()
+    k = ADDRESS_ALIASES.get(k, k)
+    if k in ADDRESS_TYPES:
+        return ADDRESS_TYPES[k]
+    for label in _ADDRESS_NAME:
+        if label.lower() == k:
+            return label
+    raise ValueError(f"Tipo di indirizzo '{t}' sconosciuto (usa: work, home, other)")
+
+
+def _clean_emails(lst) -> list[str]:
+    out, seen = [], set()
+    for e in lst or []:
+        e = (e or "").strip()
+        if not e:
+            continue
+        if "@" not in e or " " in e:
+            raise ValueError(f"Indirizzo email non valido: '{e}'")
+        if e.lower() not in seen:
+            out.append(e)
+            seen.add(e.lower())
+    if len(out) > 3:
+        raise ValueError("Un contatto può avere al massimo 3 indirizzi email")
+    return out
+
+
+def _email_objs(lst: list[str]):
+    from exchangelib.indexed_properties import EmailAddress
+    return [EmailAddress(email=e, label=EMAIL_LABELS[i]) for i, e in enumerate(lst)] or None
+
+
+def contact_emails(c) -> list[str]:
+    # niente indirizzi interni del vecchio Exchange (/o=...)
+    lst = sorted((e for e in (c.email_addresses or []) if e.email and not e.email.startswith("/")),
+                 key=lambda e: e.label or "")
+    return [e.email for e in lst]
+
+
+def contact_phones(c) -> list[dict]:
+    return [{"type": _PHONE_NAME.get(p.label, p.label), "number": p.phone_number}
+            for p in (c.phone_numbers or []) if p.phone_number]
+
+
+def _compose_name(given, surname, company=None) -> str | None:
+    return " ".join(x for x in (given, surname) if x) or company or None
+
+
+def _compose_file_as(given, surname, company=None) -> str | None:
+    if surname and given:
+        return f"{surname}, {given}"
+    return surname or given or company or None
+
+
+def contact_dict(c, full: bool = False) -> dict:
+    d = {"ref": ref_for(c.id), "id": c.id, "name": c.display_name, "emails": contact_emails(c),
+         "phones": contact_phones(c), "company": c.company_name, "source": "contatti"}
+    if full:
+        d.update({
+            "given_name": c.given_name, "surname": c.surname, "file_as": c.file_as,
+            "nickname": c.nickname, "job_title": c.job_title, "department": c.department,
+            "addresses": [{"type": _ADDRESS_NAME.get(a.label, a.label), "street": a.street,
+                           "city": a.city, "state": a.state, "zipcode": a.zipcode,
+                           "country": a.country}
+                          for a in (c.physical_addresses or [])],
+            "birthday": iso(c.birthday), "website": c.business_homepage,
+            "notes": body_text(c) or None,
+        })
+    return d
+
+
+def _digits(s: str | None) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def _personal_contacts(fields: tuple = ()) -> list:
+    base = ("id", "changekey", "display_name", "email_addresses", "phone_numbers", "company_name")
+    return [c for c in account().contacts.all().only(*base, *fields) if isinstance(c, Contact)]
+
+
+def _duplicates(emails: list[str], name: str | None, skip_id: str | None = None) -> list[str]:
+    """Contatti personali con lo stesso nome o uno degli stessi indirizzi."""
+    want = {e.lower() for e in emails}
+    out = []
+    for c in _personal_contacts():
+        if c.id == skip_id:
+            continue
+        same_mail = want & {e.lower() for e in contact_emails(c)}
+        same_name = name and (c.display_name or "").strip().lower() == name.strip().lower()
+        if same_mail or same_name:
+            out.append(f"{c.display_name} (ref {ref_for(c.id)})")
+    return out
+
+
+def _apply_phones(c, phones: list[ContactPhone] | None, replace: bool) -> bool:
+    """Imposta i telefoni: replace=True sostituisce tutto, altrimenti tocca solo i tipi indicati."""
+    from exchangelib.indexed_properties import PhoneNumber
+    if phones is None:
+        return False
+    cur = {} if replace else {p.label: p.phone_number for p in (c.phone_numbers or []) if p.phone_number}
+    for p in phones:
+        label = _phone_label(p.type)
+        num = (p.number or "").strip()
+        if num:
+            cur[label] = num
+        else:
+            cur.pop(label, None)
+    c.phone_numbers = [PhoneNumber(label=k, phone_number=v) for k, v in cur.items()] or None
+    return True
+
+
+def _apply_addresses(c, addresses: list[ContactAddress] | None, replace: bool) -> bool:
+    """Indirizzi per tipo; un indirizzo senza nessun campo toglie quello del suo tipo."""
+    from exchangelib.indexed_properties import PhysicalAddress
+    if addresses is None:
+        return False
+    cur = {} if replace else {a.label: a for a in (c.physical_addresses or [])}
+    for a in addresses:
+        label = _address_label(a.type)
+        vals = {k: (getattr(a, k) or "").strip() or None
+                for k in ("street", "city", "state", "zipcode", "country")}
+        if any(vals.values()):
+            cur[label] = PhysicalAddress(label=label, **vals)
+        else:
+            cur.pop(label, None)
+    c.physical_addresses = list(cur.values()) or None
+    return True
+
 
 @mcp.tool(annotations=RO)
 async def search_contacts(query: str, limit: int = 20) -> list[dict]:
-    """Cerca un nome o un indirizzo nei contatti personali e nella rubrica del server (GAL)."""
+    """Cerca nei contatti personali (nome, email, azienda, numero di telefono) e nella rubrica
+    del server (GAL). I contatti personali hanno un ref da usare con read_contact,
+    update_contact e delete_contact. query vuota = elenca i contatti personali."""
     def _do():
-        q = query.lower()
+        q = query.strip().lower()
+        qd = _digits(q) if len(_digits(q)) >= 4 else ""
         out, seen = [], set()
-        for c in account().contacts.all().only("display_name", "email_addresses", "phone_numbers",
-                                                "company_name"):
-            if not isinstance(c, Contact):
-                continue
-            # niente indirizzi interni del vecchio Exchange (/o=...)
-            emails = [e.email for e in (c.email_addresses or []) if e.email and not e.email.startswith("/")]
-            if q in (c.display_name or "").lower() or any(q in e.lower() for e in emails):
-                out.append({"name": c.display_name, "emails": emails, "company": c.company_name,
-                            "phones": [p.phone_number for p in (c.phone_numbers or []) if p.phone_number],
-                            "source": "contatti"})
+        for c in _personal_contacts():
+            emails = contact_emails(c)
+            hay = [(c.display_name or "").lower(), (c.company_name or "").lower(),
+                   *(e.lower() for e in emails)]
+            hit = any(q in h for h in hay) or (
+                qd and any(qd in _digits(p.phone_number) for p in (c.phone_numbers or [])))
+            if hit:
+                out.append(contact_dict(c))
                 seen.update(e.lower() for e in emails)
-        try:
-            for r in account().protocol.resolve_names([query], return_full_contact_data=False):
-                if isinstance(r, Exception):
-                    continue
-                m = r if isinstance(r, Mailbox) else getattr(r, "mailbox", r)
-                if m.email_address and m.email_address.lower() not in seen:
-                    out.append({"name": m.name, "emails": [m.email_address], "source": "rubrica server"})
-                    seen.add(m.email_address.lower())
-        except Exception as e:  # noqa: BLE001
-            log.info("resolve_names non disponibile: %s", e)
-        return out[: max(1, min(limit, 100))]
+        out.sort(key=lambda x: (x["name"] or "").lower())
+        if q:
+            try:
+                for r in account().protocol.resolve_names([query], return_full_contact_data=False):
+                    if isinstance(r, Exception):
+                        continue
+                    m = r if isinstance(r, Mailbox) else getattr(r, "mailbox", r)
+                    if m.email_address and m.email_address.lower() not in seen:
+                        out.append({"name": m.name, "emails": [m.email_address],
+                                    "source": "rubrica server"})
+                        seen.add(m.email_address.lower())
+            except Exception as e:  # noqa: BLE001
+                log.info("resolve_names non disponibile: %s", e)
+        return out[: max(1, min(limit, 200))]
+    return await run(_do)
+
+
+@mcp.tool(annotations=RO)
+async def read_contact(contact_id: str) -> dict:
+    """Tutti i dati di un contatto personale (ref da search_contacts): nomi, email, telefoni,
+    indirizzi, azienda, compleanno, note."""
+    def _do():
+        c = get_item(contact_id)
+        if not isinstance(c, Contact):
+            raise ValueError("L'elemento indicato non è un contatto")
+        return contact_dict(c, full=True)
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def create_contact(
+    given_name: str | None = None,
+    surname: str | None = None,
+    display_name: str | None = None,
+    company: str | None = None,
+    job_title: str | None = None,
+    department: str | None = None,
+    emails: list[str] | None = None,
+    phones: list[ContactPhone] | None = None,
+    addresses: list[ContactAddress] | None = None,
+    birthday: str | None = None,
+    website: str | None = None,
+    nickname: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Crea un contatto nei contatti personali. Basta un nome (o l'azienda) e almeno un dato.
+    display_name: se assente si compone da nome e cognome (o azienda).
+    emails: fino a 3 indirizzi. phones: [{type, number}], type mobile, work, home, work_fax,
+    other, company... addresses: [{type: work|home|other, street, city, state, zipcode, country}].
+    birthday: data ISO, es. 1980-05-17. Se esiste già un contatto con lo stesso nome o email
+    lo crea comunque e lo segnala nel campo avviso."""
+    def _do():
+        mails = _clean_emails(emails)
+        given, sur = (given_name or "").strip() or None, (surname or "").strip() or None
+        comp = (company or "").strip() or None
+        name = (display_name or "").strip() or _compose_name(given, sur, comp) or (mails[0] if mails else None)
+        if not name:
+            raise ValueError("Serve almeno un nome, un cognome, un'azienda o un indirizzo email")
+        c = Contact(
+            account=account(), folder=account().contacts,
+            given_name=given, surname=sur, display_name=name,
+            file_as=_compose_file_as(given, sur, comp) or name,
+            company_name=comp, job_title=job_title or None, department=department or None,
+            nickname=nickname or None, business_homepage=website or None,
+            email_addresses=_email_objs(mails),
+            birthday=parse_date(birthday) if birthday else None,
+            body=Body(notes) if notes and notes.strip() else None,
+        )
+        _apply_phones(c, phones, replace=True)
+        _apply_addresses(c, addresses, replace=True)
+        dup = _duplicates(mails, name)
+        c.save()
+        out = {"status": "creato", **contact_dict(get_item(c.id), full=True)}
+        if dup:
+            out["avviso"] = "Esistevano già contatti simili: " + "; ".join(dup)
+        return out
+    return await run(_do)
+
+
+@write_tool(annotations=WRITE)
+async def update_contact(
+    contact_id: str,
+    given_name: str | None = None,
+    surname: str | None = None,
+    display_name: str | None = None,
+    company: str | None = None,
+    job_title: str | None = None,
+    department: str | None = None,
+    emails: list[str] | None = None,
+    add_emails: list[str] | None = None,
+    remove_emails: list[str] | None = None,
+    phones: list[ContactPhone] | None = None,
+    addresses: list[ContactAddress] | None = None,
+    birthday: str | None = None,
+    website: str | None = None,
+    nickname: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Modifica un contatto personale (ref da search_contacts): cambia solo i campi indicati,
+    "" svuota un campo. Se cambiano nome o cognome e display_name non è indicato, il nome
+    visualizzato si aggiorna (a meno che fosse stato personalizzato).
+    emails: sostituisce tutti gli indirizzi (max 3); add_emails / remove_emails ne aggiungono
+    o tolgono. phones: [{type, number}] cambia solo i tipi indicati, number "" toglie quel
+    numero. addresses: [{type, ...}] sostituisce l'indirizzo di quel tipo; solo type, senza
+    altri campi, lo toglie. notes sostituisce tutte le note."""
+    def _do():
+        c = get_item(contact_id)
+        if not isinstance(c, Contact):
+            raise ValueError("L'elemento indicato non è un contatto")
+        fields: list[str] = []
+        old_name = _compose_name(c.given_name, c.surname, c.company_name)
+        old_file_as = _compose_file_as(c.given_name, c.surname, c.company_name)
+
+        def setf(attr, value, conv=lambda v: v.strip() or None):
+            if value is not None:
+                setattr(c, attr, conv(value))
+                fields.append(attr)
+
+        setf("given_name", given_name)
+        setf("surname", surname)
+        setf("company_name", company)
+        setf("job_title", job_title)
+        setf("department", department)
+        setf("nickname", nickname)
+        setf("business_homepage", website)
+        setf("birthday", birthday, lambda v: parse_date(v) if v.strip() else None)
+        setf("body", notes, lambda v: Body(v) if v.strip() else None)
+        names_changed = {"given_name", "surname", "company_name"} & set(fields)
+        if display_name is not None:
+            if not display_name.strip():
+                raise ValueError("display_name non può essere vuoto")
+            setf("display_name", display_name)
+        elif names_changed and (not c.display_name or c.display_name == old_name):
+            new = _compose_name(c.given_name, c.surname, c.company_name)
+            if new:
+                c.display_name = new
+                fields.append("display_name")
+        if names_changed and (not c.file_as or c.file_as == old_file_as):
+            new = _compose_file_as(c.given_name, c.surname, c.company_name) or c.display_name
+            if new and new != c.file_as:
+                c.file_as = new
+                fields.append("file_as")
+
+        if emails is not None or add_emails or remove_emails:
+            lst = list(emails) if emails is not None else contact_emails(c)
+            drop = {e.strip().lower() for e in (remove_emails or [])}
+            missing = drop - {e.lower() for e in lst}
+            if missing:
+                raise ValueError("Indirizzi da togliere non presenti nel contatto: "
+                                 + ", ".join(sorted(missing)))
+            lst = _clean_emails([e for e in lst if e.strip().lower() not in drop] + list(add_emails or []))
+            c.email_addresses = _email_objs(lst)
+            fields.append("email_addresses")
+        if _apply_phones(c, phones, replace=False):
+            fields.append("phone_numbers")
+        if _apply_addresses(c, addresses, replace=False):
+            fields.append("physical_addresses")
+        if not fields:
+            return {"status": "niente da modificare"}
+        c.save(update_fields=fields)
+        return {"status": "modificato", **contact_dict(get_item(c.id), full=True)}
+    return await run(_do)
+
+
+@write_tool(annotations=DESTRUCTIVE)
+async def delete_contact(contact_id: str) -> dict:
+    """Cancella un contatto personale (lo sposta in Posta eliminata). Chiedi conferma prima."""
+    def _do():
+        c = get_item(contact_id)
+        if not isinstance(c, Contact):
+            raise ValueError("L'elemento indicato non è un contatto")
+        c.move_to_trash()
+        return {"status": "contatto cancellato", "name": c.display_name}
     return await run(_do)
 
 

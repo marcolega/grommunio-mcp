@@ -43,7 +43,7 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
 | Posta, scrittura | `send_email`, `create_draft`, `send_draft`, `reply_email`, `forward_email`, `mark_email`, `move_email`, `delete_email` |
 | Calendario | `list_events`, `read_event`, `create_event`, `update_event`, `delete_event` |
 | Attività | `list_tasks`, `read_task`, `create_task`, `update_task`, `complete_task`, `delete_task` |
-| Contatti | `search_contacts` (contatti personali e rubrica del server) |
+| Contatti | `search_contacts` (contatti personali e rubrica del server), `read_contact`, `create_contact`, `update_contact`, `delete_contact` |
 
 - `create_event` accetta invitati obbligatori (`attendees`) e facoltativi (`optional_attendees`).
 - `update_event` può aggiungere invitati (`add_attendees`, `add_optional_attendees`) o toglierli (`remove_attendees`). Se cambiano solo gli invitati, l'invito parte solo a chi è stato aggiunto o tolto.
@@ -58,7 +58,10 @@ Nomi, indirizzi e IP nei file sono **esempi** da adattare:
   - se il server rifiutasse la scrittura delle proprietà MAPI, il connettore ripiega sul campo EWS `body` in solo testo semplice e lo segnala nel campo `avviso` della risposta.
 - `create_task` accetta `body` con o senza HTML e applica le stesse regole.
 - `send_draft` invia una bozza già in Bozze così com'è (destinatari, testo, allegati): la bozza esce da Bozze e la copia va in Posta inviata. Rifiuta messaggi che non sono bozze o senza destinatari. Una bozza vecchia che non serve più si toglie con `delete_email`.
-- `delete_email`, `delete_event` e `delete_task` spostano in Posta eliminata, quindi è tutto recuperabile.
+- `search_contacts` cerca nei contatti personali per nome, email, azienda o numero di telefono (bastano 4 cifre, spazi e prefissi non contano) e nella rubrica del server; con `query` vuota elenca i contatti personali. Solo i contatti personali hanno un `ref`, quelli della rubrica del server non si modificano.
+- `create_contact` crea un contatto nella cartella Contatti: nome, cognome, azienda, ruolo, reparto, fino a 3 email, telefoni `[{type, number}]` (`mobile`, `work`, `home`, `work_fax`, `other`, `company`…, anche in italiano: `cellulare`, `ufficio`, `casa`, `fax`, `altro`, `centralino`), indirizzi `[{type: work|home|other, street, city, state, zipcode, country}]`, compleanno, sito, soprannome, note (testo semplice). Il nome visualizzato e il "Salva come" (`Cognome, Nome`) si compongono da soli se non indicati. Se esiste già un contatto con lo stesso nome o la stessa email lo crea lo stesso e lo segnala in `avviso`.
+- `update_contact` cambia solo i campi indicati (`""` svuota). Email: `emails` sostituisce tutto, `add_emails`/`remove_emails` aggiungono o tolgono. Telefoni: cambia solo i tipi indicati, `number: ""` toglie quel numero. Indirizzi: sostituisce quello del tipo indicato, un indirizzo con solo `type` lo toglie. Se cambiano nome o cognome si aggiornano anche nome visualizzato e "Salva come", a meno che fossero stati personalizzati.
+- `delete_email`, `delete_event`, `delete_task` e `delete_contact` spostano in Posta eliminata, quindi è tutto recuperabile.
 - Ogni risultato ha un `ref` di 8 caratteri da usare al posto dell'id EWS lungo.
 - `send_email`, `create_draft`, `reply_email` e `forward_email` accettano allegati in due modi: `attachments` (file nuovi, `{name, content_base64, content_type?}`) e `attach_from` (allegati di un messaggio già in casella, `{message_id, attachment_name}`, senza ripassare il contenuto). Limite complessivo per messaggio: `MAX_ATTACH_MB`, predefinito 20 MB. Gli allegati di tipo messaggio (mail allegate a mail) si rimandano con `forward_email`.
 - `attach_upload`: lista di codici `upload_id` di file caricati prima con `POST /<segreto>/upload` (vedi sotto). È il modo per allegare file che l'assistente ha sul suo computer di lavoro senza ricopiarli in base64 dentro la chiamata MCP.
@@ -124,7 +127,7 @@ CLIENT_ACCESS_<x>=full       # full | write | read
 | Livello | Cosa può fare | Da dove (nginx) | Intestazione `X-MCP-Access` |
 |---|---|---|---|
 | `full` | tutto | solo IP Anthropic e LAN | assente oppure `full` |
-| `write` | tutto tranne `move_email`, `delete_email`, `delete_event`, `delete_task` | ovunque | `write` |
+| `write` | tutto tranne `move_email`, `delete_email`, `delete_event`, `delete_task`, `delete_contact` | ovunque | `write` |
 | `read` | solo strumenti di lettura | ovunque | `read` |
 
 Il controllo avviene in due punti:
@@ -174,7 +177,7 @@ Il blocco crea il `.env` con due segreti nuovi e costruisce l'immagine:
 cd /mnt/tank/apps/grommunio-mcp && \
 sudo cp .env.example .env && sudo chmod 600 .env && \
 sudo sed -i "s/^CLIENT_SECRET_1=.*/CLIENT_SECRET_1=$(openssl rand -hex 24)/; s/^CLIENT_SECRET_2=.*/CLIENT_SECRET_2=$(openssl rand -hex 24)/" .env && \
-sudo docker build -t grommunio-mcp:1.12 . && \
+sudo docker build -t grommunio-mcp:1.13 . && \
 echo "Ora metti la password: sudo nano /mnt/tank/apps/grommunio-mcp/.env"
 ```
 
@@ -182,7 +185,7 @@ Metti la password dell'account di servizio in `EWS_PASSWORD`, controlla caselle 
 
 ```bash
 cd /mnt/tank/apps/grommunio-mcp && \
-sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.12 -c "
+sudo docker run --rm --env-file .env --entrypoint python grommunio-mcp:1.13 -c "
 import server
 server.CURRENT.set(next(iter(server.MAILBOXES.values())))
 a = server.account()
@@ -196,7 +199,7 @@ Come leggere il risultato:
 
 ### 4. Avviare il container (app TrueNAS)
 
-Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.12`) deve essere quello appena costruito.
+Apps → Discover Apps → menu ⋮ → **Install via YAML**, nome `grommunio-mcp`, e incolla il contenuto di `docker-compose.yml`. Il tag dell'immagine (`grommunio-mcp:1.13`) deve essere quello appena costruito.
 
 Verifica:
 
